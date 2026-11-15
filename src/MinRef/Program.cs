@@ -11,12 +11,20 @@ namespace MinRef
         private const string Usage = @"MinRef - minimal, compilable reference assemblies for exactly the API surface you use.
 
 Usage:
+  minref init [generate options]
+  minref regenerate [<stubs dir>]
   minref generate --refs <dir> --out <dir> [options] <assembly.dll> [assembly.dll ...]
   minref verify <expected.dll> <actual.dll> [--target <name>]...
 
-Generate reads your COMPILED assemblies to find what they use, then writes stub sources for
-the assemblies they use it from. It needs the real assemblies present, so the loop is: build
-against them once, regenerate, commit the stubs. Everyone else builds from the stubs alone.
+Init is the one-time switch for a repository that commits its reference assemblies. Run it in
+the repository root: it finds the projects referencing them, builds, writes Stubs/ beside the
+references, swaps the projects' references for one import of Stubs/MinRef.props, gitignores the
+references, and proves the switch by building against the stubs and verifying. Afterwards the
+real assemblies are used whenever present, the stubs otherwise, and every local Release build
+refreshes the stubs. Regenerate refreshes them by hand.
+
+Generate is the underlying step: it reads your COMPILED assemblies to find what they use and
+writes stub sources and projects for the assemblies they use it from.
 
 Options for generate:
   --refs <dir>        Directory holding the real assemblies. Required.
@@ -26,7 +34,8 @@ Options for generate:
   --keep <file>       Extra members to keep, one per line, as Namespace.Type or
                       Namespace.Type::Member. For members reached by a computed name.
   --keep-base <name>  Full name of a base type outside the stubbed set to preserve.
-                      Defaults to System.Attribute, System.Exception, System.EventArgs.
+                      Defaults to System.Attribute, System.Exception, System.EventArgs,
+                      UnityEngine.MonoBehaviour, UnityEngine.StateMachineBehaviour.
   --tfm <moniker>     Target framework for the generated projects. Default netstandard2.1.
   --package <id:ver>  PackageReference to add to every generated project. Repeatable.
   --no-project        Write only the .cs files, no .csproj.
@@ -51,6 +60,10 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
             {
                 switch (args[0])
                 {
+                    case "init":
+                        return Initializer.Run(rest);
+                    case "regenerate":
+                        return Regenerate(rest);
                     case "generate":
                         return Generate(rest);
                     case "verify":
@@ -72,7 +85,24 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
             return options == null ? Fail(error) : Verifier.Run(options);
         }
 
-        private static int Generate(List<string> args)
+        /// <summary>The options of the last generate, saved beside the stubs. Not .rsp: the stock VS gitignore drops those.</summary>
+        public const string ArgsFile = "minref.args";
+
+        public const string PropsFile = "MinRef.props";
+
+        private static int Regenerate(List<string> args)
+        {
+            if (args.Count > 1) return Fail("regenerate takes at most one directory");
+            var directory = args.Count == 1 ? args[0] : "Stubs";
+            var file = Path.Combine(directory, ArgsFile);
+            if (!File.Exists(file)) return Fail($"{file} not found - run init or generate first");
+
+            // The saved paths are relative to the stubs directory.
+            Environment.CurrentDirectory = Path.GetFullPath(directory);
+            return Generate(File.ReadAllLines(ArgsFile).Where(l => l.Length > 0).ToList());
+        }
+
+        public static int Generate(List<string> args)
         {
             var options = GenerateOptions.Parse(args, out var error);
             if (options == null) return Fail(error);
@@ -101,10 +131,23 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
             var stubs = new StubWriter(surface, collector, options);
             var projects = new ProjectWriter(options);
 
-            foreach (var group in surface.Types
-                         .GroupBy(t => t.AssemblyName())
-                         .OrderBy(g => g.Key, StringComparer.Ordinal))
-                WriteAssembly(options, surface, stubs, projects, group);
+            var groups = surface.Types
+                .GroupBy(t => t.AssemblyName())
+                .OrderBy(g => g.Key, StringComparer.Ordinal)
+                .ToList();
+            foreach (var group in groups) WriteAssembly(options, surface, stubs, projects, group);
+
+            if (options.WriteProjects)
+            {
+                var output = Path.GetFullPath(options.OutputDirectory);
+                var references = Path.GetRelativePath(output, Path.GetFullPath(options.ReferencesDirectory)).Replace('\\', '/');
+                var real = resolver.Assemblies.Values
+                    .OrderBy(a => a.Name.Name, StringComparer.Ordinal)
+                    .Select(a => new KeyValuePair<string, string>(a.Name.Name, Path.GetFileName(a.MainModule.FileName)));
+
+                File.WriteAllText(Path.Combine(output, PropsFile), projects.WriteProps(references, real, groups.Select(g => g.Key)));
+                File.WriteAllLines(Path.Combine(output, ArgsFile), options.ToArgs(output));
+            }
 
             return 0;
         }

@@ -17,13 +17,22 @@ namespace MinRef
         /// <summary>Extra members to keep that no scan can see, for example ones reached by a computed name.</summary>
         public string KeepFile;
 
-        /// <summary>Base types outside the stubbed set that are kept anyway, because they change what a type may do.</summary>
-        public HashSet<string> KeptBases = new HashSet<string>(StringComparer.Ordinal)
+        /// <summary>
+        /// Base types outside the stubbed set that are kept anyway, because they change what a type may do.
+        /// The Unity two were each found by a consumer breaking: MonoBehaviour carries UnityEngine.Object's
+        /// == overload, and StateMachineBehaviour is the constraint on Animator.GetBehaviours&lt;T&gt;.
+        /// A kept base that never appears costs nothing.
+        /// </summary>
+        public static readonly string[] DefaultKeptBases =
         {
             "System.Attribute",
             "System.Exception",
-            "System.EventArgs"
+            "System.EventArgs",
+            "UnityEngine.MonoBehaviour",
+            "UnityEngine.StateMachineBehaviour"
         };
+
+        public HashSet<string> KeptBases = new HashSet<string>(DefaultKeptBases, StringComparer.Ordinal);
 
         public string TargetFramework = "netstandard2.1";
 
@@ -87,6 +96,25 @@ namespace MinRef
             else if (o.KeepFile != null && !File.Exists(o.KeepFile)) error = $"--keep file not found: {o.KeepFile}";
 
             return error == null ? o : null;
+        }
+
+        /// <summary>
+        /// These options as arguments again, with paths relative to <paramref name="baseDirectory"/> and
+        /// forward slashes, so `regenerate` can replay them from there on any machine.
+        /// </summary>
+        public List<string> ToArgs(string baseDirectory)
+        {
+            string Relative(string path) =>
+                Path.GetRelativePath(Path.GetFullPath(baseDirectory), Path.GetFullPath(path)).Replace('\\', '/');
+
+            var args = new List<string> { "--refs", Relative(ReferencesDirectory), "--out", ".", "--tfm", TargetFramework };
+            foreach (var target in Targets) args.AddRange(new[] { "--target", target });
+            if (KeepFile != null) args.AddRange(new[] { "--keep", Relative(KeepFile) });
+            foreach (var kept in KeptBases.Except(DefaultKeptBases)) args.AddRange(new[] { "--keep-base", kept });
+            foreach (var package in Packages) args.AddRange(new[] { "--package", package.Key + ":" + package.Value });
+            if (!ScanNameof) args.Add("--no-nameof-scan");
+            args.AddRange(Consumers.Select(Relative));
+            return args;
         }
 
         /// <summary>Splits on the last colon, so an id can never swallow the version.</summary>

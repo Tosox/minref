@@ -21,12 +21,50 @@ so contributors and CI cannot build. Stubs can live there.
 dotnet tool install -g MinRef
 ```
 
+## Switch a repository over (one command)
+
+If your projects reference committed DLLs by `HintPath` (a `References/` folder, say), run this
+once in the repository root:
+
+```
+dotnet minref init
+```
+
+It builds your projects against the real DLLs and writes `Stubs/` beside `References/`. It then
+replaces the projects' `<Reference>` items with one line,
+`<Import Project="..\Stubs\MinRef.props" />`, and adds `References/` to `.gitignore`. Finally it
+rebuilds against the stubs alone and `verify`s the result against the real build, so a success
+message means CI will compile the same thing you do. Then:
+
+```
+git rm -r --cached References
+git add -A
+git commit -m "Build against MinRef stubs instead of committed references"
+```
+
+From then on, nothing changes in how you work:
+
+- **Locally** (`References/` present) the projects build against the real DLLs, as before.
+- **In CI or a fresh clone** (`References/` absent) they build against `Stubs/`. Your existing
+  workflow needs no changes.
+- **Every local Release build refreshes `Stubs/`.** When you start using a new game API, the stubs
+  pick it up; commit them along with the code. Use `dotnet minref regenerate` to refresh by hand,
+  and set `-p:MinRefAutoRegenerate=false` to stop the automatic refresh.
+
+The target framework and `PackageReference`s for the stubs are taken from your projects; any
+`generate` option below can be passed to `init` as well. The DLLs stay in git history until you
+rewrite it (`git filter-repo --path References --invert-paths`).
+
 ## Use
 
 ```
+dotnet minref init [generate options]
+dotnet minref regenerate [<stubs dir>]
 dotnet minref generate --refs <dir> --out <dir> [options] <assembly.dll>...
 dotnet minref verify <expected.dll> <actual.dll> [--target <name>]...
 ```
+
+`init` and `regenerate` are the workflow above; `generate` is the step they are built on.
 
 `generate` reads **compiled output**, not source, which means you need one successful build against
 the real assemblies first. That is not a bootstrapping problem, it is a refresh loop:
@@ -45,24 +83,15 @@ dotnet minref generate \
   --tfm netstandard2.1 \
   --package BepInEx.Core:5.* \
   --package UnityEngine.Modules:2022.3.43 \
-  --keep-base UnityEngine.MonoBehaviour \
   src/MyMod/bin/Release/MyMod.dll
 ```
 
 This writes `Stubs/<Assembly>/<Assembly>.cs` plus a `.csproj` per assembly, wired to each other
-along the same dependency edges the real assemblies have. Reference them with
-`Private="false"` so they never reach your output:
-
-```xml
-<ProjectReference Include="..\Stubs\Assembly-CSharp\Assembly-CSharp.csproj" Private="false" />
-```
-
-If `Stubs/` sits inside your project's directory, the SDK's default `**/*.cs` glob compiles the stub
-sources straight into your own assembly — it builds, and `verify` fails. Exclude them:
-
-```xml
-<Compile Remove="Stubs/**" />
-```
+along the same dependency edges the real assemblies have, and the `MinRef.props` and `minref.args`
+that `init` and `regenerate` use. Import `MinRef.props` instead of referencing the stub projects
+yourself: it also keeps them out of your output (`Private="false"`) and out of your own
+compilation when `Stubs/` sits inside your project's directory, where the SDK's `**/*.cs` glob
+would otherwise compile them into your assembly.
 
 ### Options
 
@@ -109,16 +138,16 @@ serialization stack out of the graph — but a dropped base can change how your 
 
 The canonical case is Unity. `UnityEngine.Object` overloads `==`, so `player == null` is true for a
 destroyed object. Drop that base and the same line compiles to a plain reference comparison that
-silently disagrees. Pass `--keep-base UnityEngine.MonoBehaviour` and the chain is preserved.
+silently disagrees. Keeping `UnityEngine.MonoBehaviour` preserves the chain.
 
 The rule: **preserve any base that carries operator overloads, conversions, or members that affect
 overload resolution** — or that a generic constraint you satisfy names. Unity's
-`Animator.GetBehaviours<T>() where T : StateMachineBehaviour` only accepts your type if
-`--keep-base UnityEngine.StateMachineBehaviour` keeps that base; this one fails to compile rather
-than silently. `System.Attribute`, `System.Exception` and `System.EventArgs` are kept by
-default for the same reason.
+`Animator.GetBehaviours<T>() where T : StateMachineBehaviour` only accepts your type if that base
+is kept; this one fails to compile rather than silently.
 
-`verify` is how you find these rather than guess at them.
+Kept by default: `System.Attribute`, `System.Exception`, `System.EventArgs`,
+`UnityEngine.MonoBehaviour` and `UnityEngine.StateMachineBehaviour`. Add others with `--keep-base`.
+`verify` (and `init`, which runs it) is how you find them rather than guess at them.
 
 ## Verify
 
