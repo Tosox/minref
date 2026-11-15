@@ -1,14 +1,19 @@
 using Mono.Cecil;
+using Mono.Cecil.Cil;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Text;
 
 namespace MinRef
 {
     /// <summary>
-    /// Compares what two assemblies reference. Built against stubs and built against the real
-    /// assemblies, a consumer should record byte for byte the same references - that equality is the
-    /// whole claim the stubs make, and it is worth asserting on every build rather than assuming.
+    /// Compares two builds of one consumer - against the real assemblies and against the stubs. They
+    /// should record the same references, and that alone is not enough: a stub can be referenced
+    /// identically and still change what the consumer compiles to. An inlined constant or default
+    /// value, a lost [CallerMemberName], an overload that now binds differently - each shows only in the
+    /// method bodies or the attribute blobs. So those are compared too, instruction for instruction.
     /// </summary>
     internal static class Verifier
     {
@@ -30,15 +35,18 @@ namespace MinRef
             failures += Compare("assembly references", expected.Assemblies, actual.Assemblies);
             failures += Compare("type references", expected.Types, actual.Types);
             failures += Compare("member references", expected.Members, actual.Members);
+            failures += Compare("attributes", expected.Attributes, actual.Attributes);
+            failures += CompareBodies(expected.Bodies, actual.Bodies);
 
             if (failures > 0)
             {
-                Console.Error.WriteLine($"FAILED: {failures} reference set(s) differ");
+                Console.Error.WriteLine($"FAILED: {failures} set(s) differ");
                 return 1;
             }
 
             Console.WriteLine($"OK: {expected.Assemblies.Count} assembly, {expected.Types.Count} type " +
-                              $"and {expected.Members.Count} member references are identical");
+                              $"and {expected.Members.Count} member references are identical, " +
+                              $"and so are {expected.Bodies.Count} method bodies");
             return 0;
         }
 
@@ -61,16 +69,49 @@ namespace MinRef
             return 1;
         }
 
-        private sealed class References
+        private static int CompareBodies(SortedDictionary<string, string> expected, SortedDictionary<string, string> actual)
+        {
+            var differing = expected.Keys.Union(actual.Keys)
+                .Where(k => !expected.TryGetValue(k, out var a) || !actual.TryGetValue(k, out var b) || a != b)
+                .ToList();
+
+            const string label = "method bodies";
+            if (differing.Count == 0)
+            {
+                Console.WriteLine($"  {label,-20} {expected.Count,5}  match");
+                return 0;
+            }
+
+            Console.WriteLine($"  {label,-20} {expected.Count,5}  MISMATCH");
+            foreach (var method in differing.Take(10))
+            {
+                Console.WriteLine($"      {method}");
+                if (!expected.TryGetValue(method, out var e)) { Console.WriteLine("        only in actual"); continue; }
+                if (!actual.TryGetValue(method, out var a)) { Console.WriteLine("        only in expected"); continue; }
+
+                var left = e.Split('\n');
+                var right = a.Split('\n');
+                var line = Enumerable.Range(0, Math.Max(left.Length, right.Length))
+                    .First(i => i >= left.Length || i >= right.Length || left[i] != right[i]);
+                Console.WriteLine($"        expected: {(line < left.Length ? left[line] : "(end)")}");
+                Console.WriteLine($"        actual:   {(line < right.Length ? right[line] : "(end)")}");
+            }
+            if (differing.Count > 10) Console.WriteLine($"      ... and {differing.Count - 10} more");
+            return 1;
+        }
+
+        private sealed class Snapshot
         {
             public SortedSet<string> Assemblies = new SortedSet<string>(StringComparer.Ordinal);
             public SortedSet<string> Types = new SortedSet<string>(StringComparer.Ordinal);
             public SortedSet<string> Members = new SortedSet<string>(StringComparer.Ordinal);
+            public SortedSet<string> Attributes = new SortedSet<string>(StringComparer.Ordinal);
+            public SortedDictionary<string, string> Bodies = new SortedDictionary<string, string>(StringComparer.Ordinal);
         }
 
-        private static References Read(string path, HashSet<string> targets)
+        private static Snapshot Read(string path, HashSet<string> targets)
         {
-            var result = new References();
+            var result = new Snapshot();
 
             // No resolver: this reads metadata only and must work without any dependency on disk.
             using (var module = ModuleDefinition.ReadModule(path))
@@ -95,12 +136,87 @@ namespace MinRef
                     if (!Wanted(assembly, targets)) continue;
                     result.Members.Add($"{assembly}:{member.FullName}");
                 }
+
+                // The consumer's own code is compared whole: none of it may change.
+                var referenced = new HashSet<string>(module.AssemblyReferences.Select(r => r.Name), StringComparer.OrdinalIgnoreCase);
+                foreach (var (owner, attribute) in Attributes(module))
+                {
+                    if (IsInertAccessCheck(attribute, referenced)) continue;
+                    result.Attributes.Add($"{owner} [{attribute.Constructor.FullName}] {Convert.ToBase64String(attribute.GetBlob())}");
+                }
+
+                foreach (var method in module.GetTypes().SelectMany(t => t.Methods).Where(m => m.HasBody))
+                    result.Bodies[method.FullName] = Body(method.Body);
             }
 
             return result;
         }
 
+        /// <summary>
+        /// A publicizer writes [IgnoresAccessChecksTo] for every publicized reference, used or not; against
+        /// stubs only the used ones exist to publicize. For an assembly the module does not reference, the
+        /// attribute does nothing at run time - so only those are left out of the comparison.
+        /// </summary>
+        private static bool IsInertAccessCheck(CustomAttribute attribute, HashSet<string> referenced) =>
+            attribute.AttributeType.Name == "IgnoresAccessChecksToAttribute" &&
+            attribute.ConstructorArguments.Count == 1 && attribute.ConstructorArguments[0].Value is string target &&
+            !referenced.Contains(target);
+
         private static bool Wanted(string assembly, HashSet<string> targets) =>
             assembly != null && (targets.Count == 0 || targets.Contains(assembly));
+
+        // ----- bodies and attributes -----
+
+        /// <summary>Locals and instructions, operands by name - tokens differ between builds, names must not.</summary>
+        private static string Body(MethodBody body)
+        {
+            var sb = new StringBuilder();
+            sb.Append("locals ").Append(string.Join(", ", body.Variables.Select(v => v.VariableType.FullName))).Append('\n');
+            foreach (var handler in body.ExceptionHandlers)
+                sb.Append($"handler {handler.HandlerType} {handler.TryStart?.Offset} {handler.HandlerStart?.Offset} {handler.CatchType?.FullName}\n");
+            foreach (var instruction in body.Instructions)
+                sb.Append($"IL_{instruction.Offset:x4}: {instruction.OpCode.Name} {Operand(instruction.Operand)}\n");
+            return sb.ToString();
+        }
+
+        private static string Operand(object operand)
+        {
+            switch (operand)
+            {
+                case null: return "";
+                case Instruction target: return $"IL_{target.Offset:x4}";
+                case Instruction[] targets: return string.Join(",", targets.Select(t => $"IL_{t.Offset:x4}"));
+                case string s: return "\"" + s.Replace("\\", "\\\\").Replace("\n", "\\n").Replace("\"", "\\\"") + "\"";
+                case MemberReference member: return member.FullName;
+                case VariableDefinition variable: return "V_" + variable.Index;
+                case ParameterDefinition parameter: return "A_" + parameter.Index;
+                case CallSite site: return site.FullName;
+                case IFormattable number: return number.ToString(null, CultureInfo.InvariantCulture);
+                default: return operand.ToString();
+            }
+        }
+
+        private static IEnumerable<(string Owner, CustomAttribute Attribute)> Attributes(ModuleDefinition module)
+        {
+            var providers = new List<(string, ICustomAttributeProvider)> { ("assembly", module.Assembly), ("module", module) };
+            foreach (var type in module.GetTypes())
+            {
+                providers.Add((type.FullName, type));
+                providers.AddRange(type.GenericParameters.Select(g => ($"{type.FullName}<{g.Name}>", (ICustomAttributeProvider)g)));
+                providers.AddRange(type.Fields.Select(f => (f.FullName, (ICustomAttributeProvider)f)));
+                providers.AddRange(type.Properties.Select(p => (p.FullName, (ICustomAttributeProvider)p)));
+                providers.AddRange(type.Events.Select(e => (e.FullName, (ICustomAttributeProvider)e)));
+                foreach (var method in type.Methods)
+                {
+                    providers.Add((method.FullName, method));
+                    providers.Add((method.FullName + " return", method.MethodReturnType));
+                    providers.AddRange(method.Parameters.Select(p => ($"{method.FullName} {p.Name}", (ICustomAttributeProvider)p)));
+                    providers.AddRange(method.GenericParameters.Select(g => ($"{method.FullName}<{g.Name}>", (ICustomAttributeProvider)g)));
+                }
+            }
+
+            return providers.Where(p => p.Item2.HasCustomAttributes)
+                .SelectMany(p => p.Item2.CustomAttributes.Select(a => (p.Item1, a)));
+        }
     }
 }

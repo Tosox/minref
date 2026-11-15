@@ -268,9 +268,12 @@ namespace MinRef
         {
             foreach (var assembly in _targets.Where(_assemblies.ContainsKey).Select(t => _assemblies[t]))
                 foreach (var type in assembly.MainModule.GetTypes())
-                    if (type.IsAbstract && type.IsSealed && IsVisible(type) && type.Fields.Any(f => f.HasConstant && f.IsPublic))
+                    if (type.IsAbstract && type.IsSealed && IsVisible(type) && type.Fields.Any(f => IsConstant(f) && f.IsPublic))
                         AddType(type);
         }
+
+        /// <summary>A metadata constant, or a decimal one - which is a static readonly field with [DecimalConstant].</summary>
+        private static bool IsConstant(FieldDefinition f) => f.HasConstant || CSharpSyntax.DecimalConstant(f) != null;
 
         private static bool IsVisible(TypeDefinition type) =>
             type.IsNested ? type.IsNestedPublic && IsVisible(type.DeclaringType) : type.IsPublic;
@@ -321,6 +324,7 @@ namespace MinRef
 
         private void ExpandType(TypeDefinition td)
         {
+            AddAttributeTypes(td);
             if (td.IsNested) AddType(td.DeclaringType);
             AddType(td.BaseType);   // kept only if it is a target too
             foreach (var i in td.Interfaces) AddType(i.InterfaceType);
@@ -334,11 +338,13 @@ namespace MinRef
             // A const is inlined the same way and leaves no reference behind, so a used one is invisible
             // to every scan. Carry them all; each costs one line.
             foreach (var f in td.Fields)
-                if (f.HasConstant && (f.IsPublic || f.IsFamily || f.IsFamilyOrAssembly)) AddMember(f);
+                if (IsConstant(f) && (f.IsPublic || f.IsFamily || f.IsFamilyOrAssembly)) AddMember(f);
 
             if (_inherited.Contains(td))
                 foreach (var m in td.Methods)
                     if (m.IsPublic || m.IsFamily || m.IsFamilyOrAssembly) AddSurplus(m);
+
+            AddOverridesIn(td);
 
             var inheritedAbstracts = BaseChain(td).SelectMany(b => b.Methods)
                 .Where(m => m.IsAbstract && _surface.Members.Contains(m)).ToList();
@@ -350,10 +356,18 @@ namespace MinRef
             switch (member)
             {
                 case MethodDefinition md:
+                    AddAttributeTypes(md);
+                    AddAttributeTypes(md.MethodReturnType);
+                    foreach (var p in md.Parameters) AddAttributeTypes(p);
+                    foreach (var property in md.DeclaringType.Properties.Where(p => p.GetMethod == md || p.SetMethod == md))
+                        AddAttributeTypes(property);
                     AddType(md.ReturnType);
                     foreach (var p in md.Parameters) AddType(p.ParameterType);
                     AddConstraints(md.GenericParameters);
                     AddMember(Overridden(md));
+                    if (md.IsVirtual)
+                        foreach (var td in _surface.Types.Where(t => BaseChain(t).Contains(md.DeclaringType)).ToList())
+                            AddOverridesIn(td);
                     if (md.IsSpecialName && CSharpSyntax.PairedOperators.TryGetValue(md.Name, out var partner))
                         foreach (var other in md.DeclaringType.Methods.Where(o => o.Name == partner && SameShape(o, md, ignoreName: true)))
                             AddMember(other);
@@ -361,8 +375,33 @@ namespace MinRef
                         foreach (var td in _surface.Types.ToList()) AddImplementation(td, md);
                     break;
                 case FieldDefinition fd:
+                    AddAttributeTypes(fd);
                     AddType(fd.FieldType);
                     break;
+            }
+        }
+
+        /// <summary>
+        /// The attributes the stubs keep (CSharpSyntax.KeptAttributes) may be the library's own internal
+        /// polyfills - a netstandard library compiled with new C# defines InterpolatedStringHandler and
+        /// CollectionBuilder itself. Nothing references them, so they join the surface here, constructor
+        /// and named members included, or the stub silently drops the attribute.
+        /// </summary>
+        private void AddAttributeTypes(ICustomAttributeProvider provider)
+        {
+            if (provider == null || !provider.HasCustomAttributes) return;
+            foreach (var attribute in provider.CustomAttributes)
+            {
+                if (!CSharpSyntax.KeptAttributes.Contains(attribute.AttributeType.FullName)) continue;
+                if (!(Resolve(attribute.AttributeType) is TypeDefinition type)) continue;
+                AddType(type);
+                try
+                {
+                    AddMember(attribute.Constructor.Resolve());
+                    foreach (var name in attribute.Properties.Select(p => p.Name).Concat(attribute.Fields.Select(f => f.Name)))
+                        foreach (var member in NamedMembersUpTheChain(type, name)) AddMember(member);
+                }
+                catch (AssemblyResolutionException) { }
             }
         }
 
@@ -376,9 +415,29 @@ namespace MinRef
         // class needs an override of every abstract member its stub bases declare (else CS0534). Both
         // directions are checked as members and types arrive, so the worklist order does not matter.
 
+        /// <summary>
+        /// C# takes default values and parameter names from the most derived override the receiver's type
+        /// can see: leaf.Describe() compiles Leaf's default, not Base's - and the call still references
+        /// Base.Describe, so nothing else would bring Leaf's override in.
+        /// </summary>
+        private void AddOverridesIn(TypeDefinition type)
+        {
+            foreach (var m in type.Methods.Where(IsOverride).ToList())
+                if (Overridden(m) is MethodDefinition overridden && _surface.Members.Contains(overridden))
+                    AddSurplus(m);
+        }
+
+        /// <summary>An override - including a covariant-return one, which metadata makes a new slot.</summary>
+        private static bool IsOverride(MethodDefinition m) =>
+            m.IsVirtual && (!m.IsNewSlot || m.CustomAttributes.Any(a =>
+                a.AttributeType.FullName == "System.Runtime.CompilerServices.PreserveBaseOverridesAttribute"));
+
         /// <summary>The virtual declaration an override overrides, if it is in a target base type.</summary>
+        /// <summary>For the writer: the declaration an override overrides, within the stubbed assemblies.</summary>
+        public MethodDefinition OverriddenDeclaration(MethodDefinition m) => Overridden(m);
+
         private MethodDefinition Overridden(MethodDefinition m) =>
-            !m.IsVirtual || m.IsNewSlot
+            !IsOverride(m)
                 ? null
                 : BaseChain(m.DeclaringType).SelectMany(b => b.Methods).FirstOrDefault(b => b.IsVirtual && SameShape(m, b));
 
@@ -528,6 +587,9 @@ namespace MinRef
         /// </summary>
         /// <summary>Whether the stub projects' compile references are known - required before keeping anything foreign.</summary>
         public bool KnowsAvailability => _available != null;
+
+        /// <summary>Whether the stub projects can see a type by name; false when that is unknown.</summary>
+        public bool IsAvailable(string fullName) => _available != null && _available.Contains(fullName);
 
         public TypeDefinition ResolveForeign(TypeReference t)
         {

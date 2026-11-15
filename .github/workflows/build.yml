@@ -16,15 +16,20 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
+    # 10 builds every framework the feature matrix targets (and runs MinRef's net8.0 via RollForward).
     - uses: actions/setup-dotnet@v4
       with:
-        dotnet-version: 8.0.x
+        dotnet-version: 10.0.x
 
     - name: Build
       run: dotnet build MinRef.slnx -c Release
 
     - name: Smoke test
       run: dotnet run --project src/MinRef/MinRef.csproj -c Release --no-build -- --help
+
+    # Every C# feature from 7.3 to 14 through init, a stub-only build and verify (method bodies included).
+    - name: Feature matrix
+      run: python3 tests/run.py
 
     - name: Pack
       run: dotnet pack src/MinRef/MinRef.csproj -c Release --no-build -o nupkg

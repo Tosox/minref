@@ -195,14 +195,28 @@ Kept by default: `System.Attribute`, `System.Exception`, `System.EventArgs`,
 dotnet minref verify real-built.dll stub-built.dll
 ```
 
-Compares the assembly, type and member reference tables of two builds of the same project — one
-against the real assemblies, one against the stubs. They should be identical; that equality is the
-entire claim the stubs make. Exits non-zero on any difference, so it belongs in CI:
+Compares two builds of the same project — one against the real assemblies, one against the stubs:
+their assembly, type and member reference tables, their attribute blobs, and every method body,
+instruction for instruction. They should be identical; that equality is the entire claim the stubs
+make. References alone are not enough: a stub can be referenced identically and still change what
+you compile to — an inlined constant or default value, a lost `[CallerMemberName]`, a call that binds
+to another overload or compiles to `callvirt` instead of `call`. Exits non-zero on any difference,
+so it belongs in CI:
 
 ```yaml
 - run: dotnet build -c Release                       # against the committed stubs
 - run: dotnet minref verify baseline.dll src/MyMod/bin/Release/MyMod.dll
 ```
+
+## How MinRef itself is tested
+
+`tests/run.py` is a feature matrix: a library declaring every C# feature from 7.3 to 14 (records,
+`init`, `required`, static abstract members, extension members, interpolated string handlers, inline
+arrays, `params` collections...) and a consumer using each one, built at seven framework / C#
+version pairs - `net472` and `netstandard2.0` on C# 7.3 up to `net10.0` on C# 14, plus
+`netstandard2.1` with the newest C# and polyfilled attributes, as game mods usually are. Each pair
+goes through `init` and a build without the real assembly, and must `verify` identical, method
+bodies included. It runs in CI on every push and needs only the .NET 10 SDK and Python 3.
 
 ## What you give up
 

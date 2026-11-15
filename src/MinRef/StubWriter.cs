@@ -17,6 +17,8 @@ namespace MinRef
         private readonly Surface _surface;
         private readonly SurfaceCollector _collector;
         private readonly GenerateOptions _options;
+        private bool _usesInit;
+        private bool _usesRequired;
 
         public StubWriter(Surface surface, SurfaceCollector collector, GenerateOptions options)
         {
@@ -34,7 +36,7 @@ namespace MinRef
             sb.AppendLine("// </auto-generated>");
             sb.AppendLine();
 
-            var roots = types.Where(t => !t.IsNested).OrderBy(t => t.FullName, StringComparer.Ordinal);
+            var roots = types.Where(t => !t.IsNested && !IsCompilerGenerated(t)).OrderBy(t => t.FullName, StringComparer.Ordinal);
             foreach (var group in roots.GroupBy(t => t.Namespace).OrderBy(g => g.Key, StringComparer.Ordinal))
             {
                 var indent = "";
@@ -51,6 +53,7 @@ namespace MinRef
                 sb.AppendLine();
             }
 
+            EmitPolyfills(sb);
             return sb.ToString();
         }
 
@@ -61,6 +64,7 @@ namespace MinRef
             if (t.IsEnum) { EmitEnum(sb, t, indent); return; }
             if (IsDelegate(t)) { EmitDelegate(sb, t, indent); return; }
 
+            EmitAttributes(sb, t, indent);
             sb.AppendLine(indent + Declaration(t));
             sb.AppendLine($"{indent}{{");
 
@@ -70,8 +74,12 @@ namespace MinRef
             // emit the whole declaration again.
             var declared = new HashSet<IMemberDefinition>();
 
+            var record = IsRecord(t);
+            var extensions = ExtensionBlocks(t);
             foreach (var member in MembersOf(t))
             {
+                if (record && IsSynthesizedByRecord(t, member)) continue;
+                if (member is MethodDefinition implementation && extensions.Any(b => b.Implementations.ContainsKey(implementation))) continue;
                 switch (member)
                 {
                     case FieldDefinition f:
@@ -88,6 +96,13 @@ namespace MinRef
                         break;
                 }
             }
+
+            foreach (var block in extensions) EmitExtensionBlock(sb, block, inner);
+
+            // [InlineArray(n)] repeats the struct's one instance field, private or not; without it, CS9169.
+            if (t.IsValueType && HasAttribute(t, "System.Runtime.CompilerServices.InlineArrayAttribute") &&
+                t.Fields.FirstOrDefault(f => !f.IsStatic) is FieldDefinition element && !_surface.Members.Contains(element))
+                sb.AppendLine($"{inner}private {Type(element.FieldType, element)} {element.Name};");
 
             // The implicit constructor would call a base() the base stub does not have.
             var initializer = BaseInitializer(t);
@@ -114,13 +129,13 @@ namespace MinRef
                     }
                     else
                     {
-                        foreach (var member in MembersOf(iface.Definition))
+                        foreach (var member in MembersOf(iface.Definition).Where(m => !(m is MethodDefinition md) || IsAbstractInstance(md) || IsStaticAbstract(md)))
                             EmitExplicitImplementation(sb, name, member, context, inner, declared);
                     }
                 }
 
             foreach (var nested in _surface.Types
-                         .Where(n => n.DeclaringType == t)
+                         .Where(n => n.DeclaringType == t && !IsCompilerGenerated(n))
                          .OrderBy(n => n.Name, StringComparer.Ordinal))
                 EmitType(sb, nested, inner);
 
@@ -135,12 +150,22 @@ namespace MinRef
                         : t.IsAbstract && t.IsSealed ? "static class"
                         : "class";
 
-            var modifiers = new List<string> { "public" };
-            if (keyword == "class")
+            // unsafe: harmless, and fixed buffers and pointer signatures need it.
+            var modifiers = new List<string> { "public", "unsafe" };
+            if (keyword == "class" || keyword == "struct")
+            {
+                // A record has to stay one: `with` calls its compiler-generated <Clone>$.
+                if (IsRecord(t)) keyword = "record " + keyword;
+            }
+            if (keyword.EndsWith("class", StringComparison.Ordinal) && !keyword.StartsWith("static", StringComparison.Ordinal))
             {
                 if (t.IsAbstract) modifiers.Add("abstract");
                 else if (t.IsSealed) modifiers.Add("sealed");
             }
+
+            // A readonly struct is read without defensive copies, so the consumer's IL depends on it.
+            if (keyword.EndsWith("struct", StringComparison.Ordinal) && HasAttribute(t, "System.Runtime.CompilerServices.IsReadOnlyAttribute")) modifiers.Add("readonly");
+            if (keyword == "struct" && HasAttribute(t, "System.Runtime.CompilerServices.IsByRefLikeAttribute")) modifiers.Add("ref");
             modifiers.Add(keyword);
 
             var bases = BaseList(t);
@@ -164,7 +189,8 @@ namespace MinRef
                 bases.Add(TypeName(t.BaseType));
 
             foreach (var i in t.Interfaces)
-                if (_collector.Resolve(i.InterfaceType) != null || KeepableForeign(i.InterfaceType) != null)
+                if (!IsRecordEquatable(t, i.InterfaceType) &&
+                    (_collector.Resolve(i.InterfaceType) != null || KeepableForeign(i.InterfaceType) != null))
                     bases.Add(TypeName(i.InterfaceType));
 
             return bases;
@@ -173,6 +199,7 @@ namespace MinRef
         private void EmitEnum(StringBuilder sb, TypeDefinition t, string indent)
         {
             var underlying = t.Fields.First(f => f.Name == "value__").FieldType;
+            EmitAttributes(sb, t, indent);
             sb.AppendLine($"{indent}public enum {Bare(t.Name)} : {TypeName(underlying)}");
             sb.AppendLine($"{indent}{{");
             foreach (var f in t.Fields.Where(f => f.IsStatic && f.HasConstant))
@@ -184,8 +211,9 @@ namespace MinRef
         private void EmitDelegate(StringBuilder sb, TypeDefinition t, string indent)
         {
             var invoke = t.Methods.First(m => m.Name == "Invoke");
-            sb.AppendLine($"{indent}public delegate {TypeName(invoke.ReturnType)} " +
-                          $"{Bare(t.Name)}{GenericParameters(OwnGenericParameters(t))}({ParameterList(invoke)});");
+            var generics = OwnGenericParameters(t);
+            sb.AppendLine($"{indent}public unsafe delegate {ReturnType(invoke)} " +
+                          $"{Bare(t.Name)}{GenericParameters(generics)}({ParameterList(invoke)}){Constraints(generics)};");
         }
 
         private static bool IsDelegate(TypeDefinition t) =>
@@ -201,62 +229,81 @@ namespace MinRef
             var modifiers = Visibility(f);
             if (modifiers == null) return;
 
-            // A const is inlined into the caller, so its value is part of the contract.
+            EmitAttributes(sb, f, indent);
+
+            // A const is inlined into the caller, so its value is part of the contract. A decimal one is
+            // not a metadata constant at all, but a static readonly field carrying [DecimalConstant].
             if (f.HasConstant)
             {
-                sb.AppendLine($"{indent}{modifiers} const {TypeName(f.FieldType)} {f.Name} = {Literal(f.Constant, f.FieldType)};");
+                sb.AppendLine($"{indent}{modifiers} const {Type(f.FieldType, f)} {f.Name} = {Literal(f.Constant, f.FieldType)};");
+                return;
+            }
+            if (DecimalConstant(f) is decimal value)
+            {
+                sb.AppendLine($"{indent}{modifiers} const decimal {f.Name} = {Literal(value, f.FieldType)};");
+                return;
+            }
+
+            // fixed byte Bytes[16] is a field of a generated <Bytes>e__FixedBuffer struct, plus this attribute.
+            var fixedBuffer = f.CustomAttributes.FirstOrDefault(a => a.AttributeType.FullName == "System.Runtime.CompilerServices.FixedBufferAttribute");
+            if (fixedBuffer != null && fixedBuffer.ConstructorArguments.Count == 2 && fixedBuffer.ConstructorArguments[0].Value is TypeReference element)
+            {
+                sb.AppendLine($"{indent}{modifiers} fixed {TypeName(element)} {f.Name}[{fixedBuffer.ConstructorArguments[1].Value}];");
                 return;
             }
 
             if (f.IsStatic) modifiers += " static";
             if (f.IsInitOnly) modifiers += " readonly";
-            sb.AppendLine($"{indent}{modifiers} {TypeName(f.FieldType)} {f.Name};");
+            modifiers += Required(f);
+
+            // volatile is a modreq on the field type; without it the consumer's accesses lose their volatile. prefix.
+            if (f.FieldType is RequiredModifierType modified && modified.ModifierType.FullName == "System.Runtime.CompilerServices.IsVolatile")
+                modifiers += " volatile";
+            sb.AppendLine($"{indent}{modifiers} {Type(f.FieldType, f)} {f.Name};");
         }
 
         private void EmitProperty(StringBuilder sb, PropertyDefinition p, string indent)
         {
             var accessor = p.GetMethod ?? p.SetMethod;
-            var modifiers = Visibility(accessor) ?? Visibility(p.GetMethod == accessor ? p.SetMethod : p.GetMethod);
+            var modifiers = OverrideAccess(accessor, Visibility(accessor) ?? Visibility(p.GetMethod == accessor ? p.SetMethod : p.GetMethod));
             if (modifiers == null) return;
 
-            modifiers = p.DeclaringType.IsInterface ? "" : modifiers + Inheritance(accessor) + " ";
+            modifiers = p.DeclaringType.IsInterface ? InterfaceModifiers(accessor) : modifiers + Inheritance(accessor) + ReadOnlyMember(accessor) + Required(p) + " ";
 
             var declarationOnly = HasNoBody(accessor);
+            var setter = SetterKeyword(p.SetMethod);
             var parts = new List<string>();
             if (p.GetMethod != null) parts.Add(declarationOnly ? "get;" : "get => throw null;");
-            if (p.SetMethod != null) parts.Add(declarationOnly ? "set;" : "set => throw null;");
+            if (p.SetMethod != null) parts.Add(declarationOnly ? setter + ";" : setter + " => throw null;");
 
             // An indexer is a property with parameters; its metadata name is Item unless renamed, and a
             // rename has to be kept or the accessors a consumer calls change name.
             if (p.HasParameters && p.Name != "Item")
                 sb.AppendLine($"{indent}[global::System.Runtime.CompilerServices.IndexerName(\"{p.Name}\")]");
+            EmitAttributes(sb, p, indent);
             var name = p.HasParameters ? $"this[{string.Join(", ", p.Parameters.Select(x => Parameter(x, false)))}]" : p.Name;
-            sb.AppendLine($"{indent}{modifiers}{TypeName(p.PropertyType)} {name} {{ {string.Join(" ", parts)} }}");
+            sb.AppendLine($"{indent}{modifiers}{RefKind(p.PropertyType, accessor.MethodReturnType)}{Type(Unref(p.PropertyType), p)} {name} {{ {string.Join(" ", parts)} }}");
         }
 
         /// <summary>Accessor form rather than field-like, so static, virtual and override events all read the same.</summary>
         private void EmitEvent(StringBuilder sb, EventDefinition e, string indent)
         {
             var accessor = e.AddMethod ?? e.RemoveMethod;
-            var modifiers = Visibility(accessor) ?? Visibility(e.RemoveMethod);
+            var modifiers = OverrideAccess(accessor, Visibility(accessor) ?? Visibility(e.RemoveMethod));
             if (modifiers == null) return;
 
-            if (e.DeclaringType.IsInterface)
-            {
-                sb.AppendLine($"{indent}event {TypeName(e.EventType)} {e.Name};");
-                return;
-            }
-
             var tail = HasNoBody(accessor) ? ";" : " { add => throw null; remove => throw null; }";
-            sb.AppendLine($"{indent}{modifiers}{Inheritance(accessor)} event {TypeName(e.EventType)} {e.Name}{tail}");
+            modifiers = e.DeclaringType.IsInterface ? InterfaceModifiers(accessor) : modifiers + Inheritance(accessor) + " ";
+            sb.AppendLine($"{indent}{modifiers}event {Type(e.EventType, e)} {e.Name}{tail}");
         }
 
         private void EmitMethod(StringBuilder sb, MethodDefinition m, string indent)
         {
-            var modifiers = Visibility(m);
+            var modifiers = OverrideAccess(m, Visibility(m));
             if (modifiers == null) return;
 
             var parameters = ParameterList(m);
+            EmitAttributes(sb, m, indent);
 
             if (m.IsConstructor)
             {
@@ -266,22 +313,29 @@ namespace MinRef
 
             var tail = HasNoBody(m) ? ";" : " => throw null;";
 
-            if (m.Name == "op_Implicit" || m.Name == "op_Explicit")
+            // In an interface an operator is static abstract or static virtual (C# 11), elsewhere public static.
+            var operatorModifiers = m.DeclaringType.IsInterface ? InterfaceModifiers(m) : "public static ";
+            if (Conversion(m.Name) is string kind)
             {
-                var kind = m.Name == "op_Implicit" ? "implicit" : "explicit";
-                sb.AppendLine($"{indent}public static {kind} operator {TypeName(m.ReturnType)}({parameters}){tail}");
+                var checkedKeyword = m.Name == "op_CheckedExplicit" ? "checked " : "";
+                sb.AppendLine($"{indent}{operatorModifiers}{kind} operator {checkedKeyword}{ReturnType(m)}({parameters}){tail}");
                 return;
             }
 
             // Emitted as a method named op_Subtraction, it compiles - and `a - b` still does not.
             if (m.IsSpecialName && m.IsStatic && Operator(m.Name) is string token)
             {
-                sb.AppendLine($"{indent}public static {TypeName(m.ReturnType)} operator {token}({parameters}){tail}");
+                sb.AppendLine($"{indent}{operatorModifiers}{ReturnType(m)} operator {token}({parameters}){tail}");
+                return;
+            }
+            if (m.IsSpecialName && !m.IsStatic && CompoundOperator(m.Name) is string compound)
+            {
+                sb.AppendLine($"{indent}{modifiers}{Inheritance(m)} void operator {compound}({parameters}){tail}");
                 return;
             }
 
-            modifiers = m.DeclaringType.IsInterface ? "" : modifiers + Inheritance(m) + " ";
-            sb.AppendLine($"{indent}{modifiers}{TypeName(m.ReturnType)} {m.Name}" +
+            modifiers = m.DeclaringType.IsInterface ? InterfaceModifiers(m) : modifiers + Inheritance(m) + ReadOnlyMember(m) + " ";
+            sb.AppendLine($"{indent}{modifiers}{ReturnType(m)} {m.Name}" +
                           $"{GenericParameters(m.GenericParameters)}({parameters})" +
                           $"{Constraints(m.GenericParameters)}{tail}");
         }
@@ -307,14 +361,27 @@ namespace MinRef
         {
             var parts = new List<string>();
             if (p.GetMethod != null) parts.Add("get => throw null;");
-            if (p.SetMethod != null) parts.Add("set => throw null;");
+            if (p.SetMethod != null) parts.Add(SetterKeyword(p.SetMethod) + " => throw null;");
             var member = p.HasParameters ? $"this[{ExplicitParameters(p.Parameters, context)}]" : p.Name;
-            sb.AppendLine($"{indent}{TypeName(p.PropertyType.Substitute(context))} {name}.{member} {{ {string.Join(" ", parts)} }}");
+            var isStatic = (p.GetMethod ?? p.SetMethod).IsStatic ? "static " : "";
+            sb.AppendLine($"{indent}{isStatic}{TypeName(p.PropertyType.Substitute(context))} {name}.{member} {{ {string.Join(" ", parts)} }}");
         }
 
-        private void EmitExplicitMethod(StringBuilder sb, string name, MethodDefinition m, GenericInstanceType context, string indent) =>
-            sb.AppendLine($"{indent}{TypeName(m.ReturnType.Substitute(context))} {name}.{m.Name}" +
-                          $"{GenericParameters(m.GenericParameters)}({ExplicitParameters(m.Parameters, context)}) => throw null;");
+        /// <summary>Static abstract members (C# 11) are implemented explicitly too: static T IFoo&lt;T&gt;.Zero.</summary>
+        private void EmitExplicitMethod(StringBuilder sb, string name, MethodDefinition m, GenericInstanceType context, string indent)
+        {
+            var isStatic = m.IsStatic ? "static " : "";
+            var returns = TypeName(m.ReturnType.Substitute(context));
+            var parameters = ExplicitParameters(m.Parameters, context);
+            if (Conversion(m.Name) is string kind)
+                sb.AppendLine($"{indent}{isStatic}{kind} {name}.operator {(m.Name == "op_CheckedExplicit" ? "checked " : "")}{returns}({parameters}) => throw null;");
+            else if (m.IsSpecialName && Operator(m.Name) is string token)
+                sb.AppendLine($"{indent}{isStatic}{returns} {name}.operator {token}({parameters}) => throw null;");
+            else
+                sb.AppendLine($"{indent}{isStatic}{returns} {name}.{m.Name}{GenericParameters(m.GenericParameters)}({parameters}) => throw null;");
+        }
+
+        private static bool IsStaticAbstract(MethodDefinition m) => m != null && m.IsStatic && m.IsAbstract;
 
         /// <summary>No defaults: on an explicit implementation they are meaningless (CS1066).</summary>
         private static string ExplicitParameters(IEnumerable<ParameterDefinition> parameters, GenericInstanceType context) =>
@@ -342,6 +409,22 @@ namespace MinRef
         /// </summary>
         private string Visibility(MethodDefinition m) =>
             m == null ? null : Access(m) ?? (_surface.Referenced.Contains(m) ? "public" : null);
+
+        /// <summary>
+        /// C# requires an override to repeat what it overrides - and a protected internal member of another
+        /// assembly is overridden as protected. IL is laxer: publicized game assemblies (NuGet "GameLibs")
+        /// override protected internal with public, which no C# can say.
+        /// </summary>
+        private string OverrideAccess(MethodDefinition m, string access)
+        {
+            if (access == null || m.DeclaringType.IsInterface || !Inheritance(m).Contains("override")) return access;
+            var overridden = _collector.OverriddenDeclaration(m);
+            var declared = overridden == null ? null : Access(overridden);
+            if (declared == null) return access;
+            return declared == "protected internal" && overridden.Module.Assembly.Name.Name != m.Module.Assembly.Name.Name
+                ? "protected"
+                : declared;
+        }
 
         private string Visibility(FieldDefinition f) => Access(f) ?? (_surface.Referenced.Contains(f) ? "public" : null);
 
@@ -380,7 +463,7 @@ namespace MinRef
         {
             var result = new List<(TypeDefinition, TypeReference, bool)>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            var queue = new Queue<TypeReference>(t.Interfaces.Select(i => i.InterfaceType));
+            var queue = new Queue<TypeReference>(t.Interfaces.Select(i => i.InterfaceType).Where(i => !IsRecordEquatable(t, i)));
 
             while (queue.Count > 0)
             {
@@ -439,27 +522,41 @@ namespace MinRef
             var definition = _collector.ResolveForeign(reference);
             if (definition == null || !definition.IsInterface || !(definition.IsPublic || definition.IsNestedPublic)) return null;
 
+            // A framework interface with static abstract members (INumber<T> and kin) would need dozens implemented.
+            if (definition.Methods.Any(IsStaticAbstract)) return null;
             var required = definition.Methods.Where(IsAbstractInstance);
             return required.All(_collector.IsCompilable) && definition.Interfaces.All(i => KeepableForeign(i.InterfaceType) != null || _collector.Resolve(i.InterfaceType) != null)
                 ? definition
                 : null;
         }
 
-        /// <summary>Interface members and abstract class members are declared without a body; abstract has no meaning on a struct.</summary>
-        private static bool HasNoBody(MethodDefinition m) =>
-            m.DeclaringType.IsInterface || (m.IsAbstract && !m.DeclaringType.IsValueType);
+        /// <summary>
+        /// Abstract members are declared without a body; abstract has no meaning on a struct. An interface
+        /// member with a body - a default implementation, or a static member - keeps one.
+        /// </summary>
+        private static bool HasNoBody(MethodDefinition m) => m.IsAbstract && !m.DeclaringType.IsValueType;
+
+        /// <summary>
+        /// Interface members are public and virtual by default. Static ones say so - and a static one
+        /// without a body is static abstract (C# 11), with one is static or static virtual.
+        /// </summary>
+        private static string InterfaceModifiers(MethodDefinition m) =>
+            !m.IsStatic ? "" : m.IsAbstract ? "static abstract " : m.IsVirtual ? "static virtual " : "static ";
 
         private static bool IsExtension(MethodDefinition m) =>
             m.IsStatic && m.CustomAttributes.Any(a => a.AttributeType.Name == "ExtensionAttribute");
 
-        private static string ParameterList(MethodDefinition m) =>
+        private string ParameterList(MethodDefinition m) =>
             string.Join(", ", m.Parameters.Select((p, i) => Parameter(p, i == 0 && IsExtension(m))));
 
-        private static string Parameter(ParameterDefinition p, bool isExtensionTarget)
+        private string Parameter(ParameterDefinition p, bool isExtensionTarget)
         {
             var sb = new StringBuilder();
 
-            if (p.CustomAttributes.Any(a => a.AttributeType.Name == "ParamArrayAttribute")) sb.Append("params ");
+            sb.Append(InlineAttributes(p));
+            // params arrays carry [ParamArray]; params collections (C# 13: Span, IEnumerable, List...) [ParamCollection].
+            if (p.CustomAttributes.Any(a => a.AttributeType.Name == "ParamArrayAttribute" || a.AttributeType.Name == "ParamCollectionAttribute"))
+                sb.Append("params ");
             if (isExtensionTarget) sb.Append("this ");
 
             var type = p.ParameterType;
@@ -469,12 +566,298 @@ namespace MinRef
                 type = byRef.ElementType;
             }
 
-            sb.Append(TypeName(type) + " " + Escape(p.Name));
+            sb.Append(Type(type, p) + " " + Escape(p.Name));
 
             // Optional parameters are part of the call site, so their defaults have to survive.
             if (p.HasConstant) sb.Append(" = " + Literal(p.Constant, type));
+            else if (DecimalConstant(p) is decimal value) sb.Append(" = " + Literal(value, type));
 
             return sb.ToString();
+        }
+
+        // ----- signatures and attributes -----
+
+        /// <summary>A type as a member's signature spells it: tuple element names, nint and nuint included.</summary>
+        private static string Type(TypeReference type, ICustomAttributeProvider provider)
+        {
+            var native = provider?.CustomAttributes.FirstOrDefault(a =>
+                a.AttributeType.FullName == "System.Runtime.CompilerServices.NativeIntegerAttribute");
+            var dynamic = provider?.CustomAttributes.FirstOrDefault(a =>
+                a.AttributeType.FullName == "System.Runtime.CompilerServices.DynamicAttribute");
+            return TypeName(type, new Decorations
+            {
+                TupleNames = TupleNames(provider),
+                AllNative = native != null && native.ConstructorArguments.Count == 0,
+                NativeIntegers = native?.ConstructorArguments.FirstOrDefault().Value is CustomAttributeArgument[] flags
+                    ? new Queue<bool>(flags.Select(f => (bool)f.Value))
+                    : null,
+                // shortcut: callers strip a by-ref before naming the type, so `ref dynamic` loses its first
+                // flag and misreads; nothing has needed it yet.
+                DynamicFlags = dynamic == null ? null
+                    : dynamic.ConstructorArguments.FirstOrDefault().Value is CustomAttributeArgument[] dynamicFlags
+                        ? new Queue<bool>(dynamicFlags.Select(f => (bool)f.Value))
+                        : new Queue<bool>(new[] { true }),
+            });
+        }
+
+        /// <summary>
+        /// `init` and `required` need types older frameworks lack; the real assembly carried its own
+        /// internal copies, and so does the stub - only where its frameworks do not have them.
+        /// </summary>
+        private void EmitPolyfills(StringBuilder sb)
+        {
+            var missing = new List<string>();
+            if (_usesInit) missing.Add("IsExternalInit");
+            if (_usesRequired) missing.AddRange(new[] { "RequiredMemberAttribute", "CompilerFeatureRequiredAttribute" });
+            // Not where the frameworks have it, nor where the library's own polyfill is stubbed already.
+            missing.RemoveAll(name => _collector.IsAvailable("System.Runtime.CompilerServices." + name) ||
+                                      _surface.Types.Any(t => t.FullName == "System.Runtime.CompilerServices." + name));
+            if (missing.Count == 0) return;
+
+            sb.AppendLine("namespace System.Runtime.CompilerServices");
+            sb.AppendLine("{");
+            foreach (var name in missing)
+            {
+                if (name == "IsExternalInit") sb.AppendLine("    internal static class IsExternalInit { }");
+                if (name == "RequiredMemberAttribute") sb.AppendLine("    internal sealed class RequiredMemberAttribute : global::System.Attribute { }");
+                if (name == "CompilerFeatureRequiredAttribute")
+                    sb.AppendLine("    internal sealed class CompilerFeatureRequiredAttribute : global::System.Attribute { public CompilerFeatureRequiredAttribute(string featureName) { } public bool IsOptional { get; init; } }");
+            }
+            sb.AppendLine("}");
+        }
+
+        /// <summary>
+        /// required (C# 11): the compiler marks the constructors of every type deriving from one with required
+        /// members, the consumer's included - so its absence changes the consumer, not just the stub.
+        /// </summary>
+        private string Required(ICustomAttributeProvider member)
+        {
+            if (!HasAttribute(member, "System.Runtime.CompilerServices.RequiredMemberAttribute")) return "";
+            _usesRequired = true;
+            return " required";
+        }
+
+        /// <summary>init is a setter whose return carries modreq(IsExternalInit).</summary>
+        private string SetterKeyword(MethodDefinition setter)
+        {
+            if (setter?.ReturnType is RequiredModifierType m && m.ModifierType.FullName == "System.Runtime.CompilerServices.IsExternalInit")
+            {
+                _usesInit = true;
+                return "init";
+            }
+            return "set";
+        }
+
+        // ----- extension members (C# 14) -----
+
+        /// <summary>
+        /// One extension(...) block as the compiler encodes it: a nested marker type whose &lt;Extension&gt;$
+        /// method carries the receiver, and declarations in its grouping type tagged [ExtensionMarker]
+        /// with the marker's name. The consumer calls the implementations - ordinary static methods of the
+        /// static class - and the stub has to rebuild the block, or the compiler generates them twice.
+        /// </summary>
+        private sealed class ExtensionBlock
+        {
+            public TypeDefinition Marker;
+            public ParameterDefinition Receiver;
+            /// <summary>Implementation method -> the declaration it implements.</summary>
+            public Dictionary<MethodDefinition, MethodDefinition> Implementations = new Dictionary<MethodDefinition, MethodDefinition>();
+            public TypeDefinition Grouping;
+        }
+
+        private static List<ExtensionBlock> ExtensionBlocks(TypeDefinition t)
+        {
+            var blocks = new List<ExtensionBlock>();
+            if (!(t.IsAbstract && t.IsSealed)) return blocks;
+
+            foreach (var grouping in t.NestedTypes.Where(n => n.IsSpecialName && n.Name.StartsWith("<G>$", StringComparison.Ordinal)))
+                foreach (var marker in grouping.NestedTypes.Where(n => n.IsSpecialName && n.Name.StartsWith("<M>$", StringComparison.Ordinal)))
+                {
+                    var receiver = marker.Methods.FirstOrDefault(m => m.Name == "<Extension>$")?.Parameters.FirstOrDefault();
+                    if (receiver == null) continue;
+                    var block = new ExtensionBlock { Marker = marker, Receiver = receiver, Grouping = grouping };
+
+                    foreach (var declaration in grouping.Methods.Where(m => m.CustomAttributes.Any(a =>
+                                 a.AttributeType.Name == "ExtensionMarkerAttribute" && (string)a.ConstructorArguments[0].Value == marker.Name)))
+                    {
+                        var count = declaration.Parameters.Count + (declaration.IsStatic ? 0 : 1);
+                        var generics = marker.GenericParameters.Count + declaration.GenericParameters.Count;
+                        var implementation = t.Methods.FirstOrDefault(m => m.IsStatic && m.Name == declaration.Name &&
+                            m.Parameters.Count == count && m.GenericParameters.Count == generics &&
+                            !block.Implementations.ContainsKey(m));
+                        if (implementation != null) block.Implementations[implementation] = declaration;
+                    }
+                    blocks.Add(block);
+                }
+            return blocks;
+        }
+
+        private void EmitExtensionBlock(StringBuilder sb, ExtensionBlock block, string indent)
+        {
+            var used = block.Implementations.Where(i => _surface.Members.Contains(i.Key)).ToList();
+            if (used.Count == 0) return;
+
+            var receiverType = block.Receiver.ParameterType;
+            var refKind = receiverType is ByReferenceType ? (block.Receiver.IsIn ? "in " : "ref ") : "";
+            var generics = block.Marker.GenericParameters;
+            sb.AppendLine($"{indent}extension{GenericParameters(generics)}({refKind}{Type(Unref(receiverType), block.Receiver)} {Escape(block.Receiver.Name)}){Constraints(generics)}");
+            sb.AppendLine($"{indent}{{");
+            var inner = indent + "    ";
+
+            // Properties by their declarations' accessors; signatures from the implementations, whose
+            // generic parameters carry the block's real names.
+            var declared = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in block.Grouping.Properties)
+            {
+                var accessors = used.Where(u => u.Value == property.GetMethod || u.Value == property.SetMethod).ToList();
+                if (accessors.Count == 0 || !declared.Add(property.Name)) continue;
+                var getter = used.FirstOrDefault(u => u.Value == property.GetMethod).Key;
+                var setter = used.FirstOrDefault(u => u.Value == property.SetMethod).Key;
+                var isStatic = (property.GetMethod ?? property.SetMethod).IsStatic ? "static " : "";
+                var type = getter != null ? ReturnType(getter) : Type(setter.Parameters.Last().ParameterType, setter.Parameters.Last());
+                var parts = new List<string>();
+                if (property.GetMethod != null) parts.Add("get => throw null;");
+                if (property.SetMethod != null) parts.Add("set => throw null;");
+                sb.AppendLine($"{inner}public {isStatic}{type} {property.Name} {{ {string.Join(" ", parts)} }}");
+            }
+
+            foreach (var (implementation, declaration) in used.Select(u => (u.Key, u.Value)))
+            {
+                if (block.Grouping.Properties.Any(p => p.GetMethod == declaration || p.SetMethod == declaration)) continue;
+                var isStatic = declaration.IsStatic ? "static " : "";
+                var parameters = implementation.Parameters.Skip(declaration.IsStatic ? 0 : 1).Select(p => Parameter(p, false));
+                var own = implementation.GenericParameters.Skip(generics.Count).ToList();
+                sb.AppendLine($"{inner}public {isStatic}{ReturnType(implementation)} {declaration.Name}{GenericParameters(own)}" +
+                              $"({string.Join(", ", parameters)}){Constraints(own)} => throw null;");
+            }
+            sb.AppendLine($"{indent}}}");
+        }
+
+        // ----- records -----
+
+        /// <summary>A record class has a <![CDATA[<Clone>$]]> method; a record struct, the PrintMembers its ToString calls.</summary>
+        private static bool IsRecord(TypeDefinition t) =>
+            t.Methods.Any(m => m.Name == "<Clone>$") ||
+            (t.IsValueType && t.Methods.Any(m => m.Name == "PrintMembers") && t.Methods.Any(m => m.Name == "op_Equality"));
+
+        private static readonly HashSet<string> RecordMembers = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "<Clone>$", "get_EqualityContract", "Equals", "GetHashCode", "ToString", "PrintMembers", "op_Equality", "op_Inequality",
+        };
+
+        /// <summary>What a record declaration makes the compiler write - declaring it again is an error.</summary>
+        private static bool IsSynthesizedByRecord(TypeDefinition t, IMemberDefinition member) =>
+            member is MethodDefinition m &&
+            (RecordMembers.Contains(m.Name) ||
+             (m.IsConstructor && !m.IsStatic && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == t.FullName));
+
+        private static bool IsRecordEquatable(TypeDefinition t, TypeReference iface) =>
+            iface is GenericInstanceType g && g.ElementType.FullName == "System.IEquatable`1" && IsRecord(t);
+
+        private static Queue<string> TupleNames(ICustomAttributeProvider provider)
+        {
+            var attribute = provider?.CustomAttributes.FirstOrDefault(a =>
+                a.AttributeType.FullName == "System.Runtime.CompilerServices.TupleElementNamesAttribute");
+            return attribute?.ConstructorArguments.FirstOrDefault().Value is CustomAttributeArgument[] names
+                ? new Queue<string>(names.Select(n => n.Value as string))
+                : null;
+        }
+
+        /// <summary>A return type, with ref readonly where the compiler marked one (IsReadOnly on the return).</summary>
+        private static string ReturnType(MethodDefinition m) =>
+            RefKind(m.ReturnType, m.MethodReturnType) + Type(Unref(m.ReturnType), m.MethodReturnType);
+
+        /// <summary>
+        /// ref readonly is a modreq(InAttribute) wrapped around the by-ref, plus IsReadOnly on the return;
+        /// written as plain ref, the consumer's call site references a different signature.
+        /// </summary>
+        private static string RefKind(TypeReference type, MethodReturnType returnType) =>
+            IsReadOnlyRef(type) ? "ref readonly "
+            : !(type is ByReferenceType) ? ""
+            : returnType != null && HasAttribute(returnType, "System.Runtime.CompilerServices.IsReadOnlyAttribute") ? "ref readonly "
+            : "ref ";
+
+        private static bool IsReadOnlyRef(TypeReference type) =>
+            type is RequiredModifierType m && m.ElementType is ByReferenceType &&
+            m.ModifierType.FullName == "System.Runtime.InteropServices.InAttribute";
+
+        private static TypeReference Unref(TypeReference type)
+        {
+            if (IsReadOnlyRef(type)) type = ((RequiredModifierType)type).ElementType;
+            return type is ByReferenceType byRef ? byRef.ElementType : type;
+        }
+
+        /// <summary>A readonly member of a non-readonly struct (C# 8): called without a defensive copy.</summary>
+        private static string ReadOnlyMember(MethodDefinition m) =>
+            m.DeclaringType.IsValueType && !HasAttribute(m.DeclaringType, "System.Runtime.CompilerServices.IsReadOnlyAttribute") &&
+            HasAttribute(m, "System.Runtime.CompilerServices.IsReadOnlyAttribute") ? " readonly" : "";
+
+        private static bool HasAttribute(ICustomAttributeProvider provider, string fullName) =>
+            provider.HasCustomAttributes && provider.CustomAttributes.Any(a => a.AttributeType.FullName == fullName);
+
+        private static bool IsCompilerGenerated(TypeDefinition t) => t.Name.StartsWith("<", StringComparison.Ordinal);
+
+        private void EmitAttributes(StringBuilder sb, ICustomAttributeProvider provider, string indent)
+        {
+            foreach (var text in AttributeTexts(provider)) sb.AppendLine($"{indent}[{text}]");
+        }
+
+        private string InlineAttributes(ICustomAttributeProvider provider) =>
+            string.Concat(AttributeTexts(provider).Select(text => $"[{text}] "));
+
+        private IEnumerable<string> AttributeTexts(ICustomAttributeProvider provider)
+        {
+            if (!provider.HasCustomAttributes) yield break;
+            foreach (var attribute in provider.CustomAttributes)
+            {
+                if (!CSharpSyntax.KeptAttributes.Contains(attribute.AttributeType.FullName) || !IsUsable(attribute.AttributeType)) continue;
+                if (IsCompilerMarker(provider, attribute)) continue;
+
+                string text;
+                try { text = AttributeText(attribute); }
+                catch (AssemblyResolutionException) { continue; }   // an enum argument whose type is nowhere on disk
+                yield return text;
+            }
+        }
+
+        /// <summary>
+        /// The [Obsolete(error: true)] the compiler puts on ref structs and on constructors of types with
+        /// required members, to stop old compilers using them. Copied, it stops every compiler.
+        /// </summary>
+        private static bool IsCompilerMarker(ICustomAttributeProvider provider, CustomAttribute attribute) =>
+            attribute.AttributeType.FullName == "System.ObsoleteAttribute" &&
+            (HasAttribute(provider, "System.Runtime.CompilerServices.CompilerFeatureRequiredAttribute") ||
+             HasAttribute(provider, "System.Runtime.CompilerServices.IsByRefLikeAttribute"));
+
+        /// <summary>An attribute type the stubs can name: a stubbed one, or one their compile references have.</summary>
+        private bool IsUsable(TypeReference type) =>
+            _collector.Resolve(type) is TypeDefinition target ? _surface.Types.Contains(target)
+            : !_collector.KnowsAvailability || _collector.ResolveForeign(type) != null;
+
+        private static string AttributeText(CustomAttribute attribute)
+        {
+            var arguments = attribute.ConstructorArguments.Select(Argument)
+                .Concat(attribute.Properties.Select(p => p.Name + " = " + Argument(p.Argument)))
+                .Concat(attribute.Fields.Select(f => f.Name + " = " + Argument(f.Argument)))
+                .ToList();
+            return TypeName(attribute.AttributeType) + (arguments.Count > 0 ? "(" + string.Join(", ", arguments) + ")" : "");
+        }
+
+        private static string Argument(CustomAttributeArgument argument)
+        {
+            switch (argument.Value)
+            {
+                case null:
+                    return argument.Type.FullName == "System.String" ? "null" : $"default({TypeName(argument.Type)})";
+                case TypeReference type:
+                    return $"typeof({(type.HasGenericParameters ? OpenTypeName(type) : TypeName(type))})";
+                case CustomAttributeArgument boxed:
+                    return Argument(boxed);
+                case CustomAttributeArgument[] elements:
+                    return $"new {TypeName(argument.Type)} {{ {string.Join(", ", elements.Select(Argument))} }}";
+                default:
+                    return Literal(argument.Value, argument.Type);
+            }
         }
     }
 }

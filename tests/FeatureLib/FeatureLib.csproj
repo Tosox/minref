@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The stand-in for a binary dependency: every C# feature a consumer can use, one folder per C#
+    version that introduced it. tests/run.py builds it at each (framework, C# version) pair and passes
+    FeatureLevel, which drops the folders above that version.
+  -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <FeatureLevel>7</FeatureLevel>
+    <!-- legacy: an old framework compiled with a new C# - no runtime-dependent features, own polyfills. -->
+    <Runtime>modern</Runtime>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyVersion>1.2.3.4</AssemblyVersion>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS0067;CS0169;CS0414;CS0649;CS0660;CS0661;CS8618</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="V8/**" Condition="$(FeatureLevel) &lt; 8" />
+    <Compile Remove="V9/**" Condition="$(FeatureLevel) &lt; 9" />
+    <Compile Remove="V10/**" Condition="$(FeatureLevel) &lt; 10" />
+    <Compile Remove="V11/**" Condition="$(FeatureLevel) &lt; 11" />
+    <Compile Remove="V12/**" Condition="$(FeatureLevel) &lt; 12" />
+    <Compile Remove="V13/**" Condition="$(FeatureLevel) &lt; 13" />
+    <Compile Remove="V14/**" Condition="$(FeatureLevel) &lt; 14" />
+    <Compile Remove="**/*.runtime.cs" Condition="'$(Runtime)' == 'legacy'" />
+    <Compile Remove="Polyfills.cs" Condition="'$(Runtime)' != 'legacy'" />
+  </ItemGroup>
+
+</Project>

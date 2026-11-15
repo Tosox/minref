@@ -32,6 +32,8 @@ namespace MinRef
             public string File;         // full path of the real assembly
             public string Assembly;     // the assembly name inside it, which is what gets stubbed
             public string Probe;        // MSBuild expression for File, valid in any consumer
+            public bool Publicize;      // Publicize="true": a publicizer must run on the stub too
+            public string Project;      // MSBuildProjectName of the consumer it came from
         }
 
         /// <summary>One project at one target framework.</summary>
@@ -46,6 +48,8 @@ namespace MinRef
             public List<string> SearchDirectories = new List<string>();
             public List<string> CompileReferences = new List<string>();
             public List<string> RestoreSources = new List<string>();
+            /// <summary>Packages the SDK adds itself (NETStandard.Library): a stub listing them again only warns.</summary>
+            public HashSet<string> ImplicitPackages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
 
         // ----- init -----
@@ -217,11 +221,15 @@ namespace MinRef
             foreach (var directory in consumers.SelectMany(c => c.SearchDirectories).Distinct(StringComparer.OrdinalIgnoreCase))
                 if (!stubbed.Contains(directory)) generate.AddRange(new[] { "--search", directory });
 
-            // Only when every consumer told us; a speculative member is kept if it compiles for all of them.
+            // Only when every consumer told us. Within one framework the stub projects get every consumer's
+            // packages, so their references add up; across frameworks a type must exist in each (Span is not
+            // in net472). Intersecting per project dropped Unity whenever a sibling project had no Unity
+            // package - and with it ScriptableObject as a base, which silently lost Unity's == overload.
             if (consumers.All(c => c.CompileReferences.Count > 0))
             {
                 var common = consumers
-                    .Select(c => c.CompileReferences.Select(Path.GetFileName))
+                    .GroupBy(c => c.Framework, StringComparer.OrdinalIgnoreCase)
+                    .Select(g => g.SelectMany(c => c.CompileReferences.Select(Path.GetFileName)))
                     .Aggregate((a, b) => a.Intersect(b, StringComparer.OrdinalIgnoreCase))
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 foreach (var file in consumers.SelectMany(c => c.CompileReferences)
@@ -251,8 +259,11 @@ namespace MinRef
             var code = Program.Generate(generate, saveArgs: false);
             if (code != 0) return code;
 
+            var publicized = consumers.SelectMany(c => c.References).Where(r => r.Publicize)
+                .Select(r => new KeyValuePair<string, string>(r.Assembly, r.Project))
+                .Distinct().ToList();
             File.WriteAllText(Path.Combine(stubs, Program.PropsFile), ProjectWriter.WriteProps(
-                references.Select(r => new KeyValuePair<string, string>(r.Identity, r.Probe)).ToList()));
+                references.Select(r => new KeyValuePair<string, string>(r.Identity, r.Probe)).ToList(), publicized));
 
             var saved = Rebase(options, stubs);
             foreach (var project in consumers.Select(c => c.Project).Distinct())
@@ -323,7 +334,9 @@ namespace MinRef
                     Identity = identity,
                     File = file,
                     Assembly = assembly,
-                    Probe = Probe(root, stubs, file, WrittenHintPath(project, identity))
+                    Probe = Probe(root, stubs, file, WrittenHintPath(project, identity)),
+                    Publicize = string.Equals(Metadata(item, "Publicize"), "true", StringComparison.OrdinalIgnoreCase),
+                    Project = Path.GetFileNameWithoutExtension(project)
                 });
             }
 
@@ -333,6 +346,7 @@ namespace MinRef
                 .ToDictionary(g => g.Key, g => Metadata(g.First(), "Version"), StringComparer.OrdinalIgnoreCase);
             foreach (var item in Items(json, "PackageReference"))
             {
+                if (string.Equals(Metadata(item, "IsImplicitlyDefined"), "true", StringComparison.OrdinalIgnoreCase)) consumer.ImplicitPackages.Add(Metadata(item, "Identity"));
                 var id = Metadata(item, "Identity");
                 var version = Metadata(item, "VersionOverride");
                 if (version.Length == 0) version = Metadata(item, "Version");
@@ -386,7 +400,7 @@ namespace MinRef
             // would version the stub from git and break the AssemblyVersion it has to match.
             // A targeting pack (NETStandard.Library.Ref) looks like a package too, but is the framework itself.
             var packages = paths
-                .Where(i => Metadata(i, "FrameworkReferenceName").Length == 0)
+                .Where(i => Metadata(i, "FrameworkReferenceName").Length == 0 && !consumer.ImplicitPackages.Contains(Metadata(i, "NuGetPackageId")))
                 .Select(i => (Id: Metadata(i, "NuGetPackageId"), Version: Metadata(i, "NuGetPackageVersion")))
                 .Where(p => p.Id.Length > 0 && p.Version.Length > 0)
                 .Select(p => p.Id + ":" + p.Version)
