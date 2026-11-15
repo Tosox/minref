@@ -34,13 +34,15 @@ It asks MSBuild what each project references, so it does not matter where those 
 the paths are written (`lib\Foo.dll`, `C:\Games\X\Managed\Foo.dll`, `$(GameDir)\Managed\Foo.dll`).
 Then it:
 
-1. builds your projects against the real assemblies,
-2. writes a trimmed copy of every assembly referenced that way to `Stubs/`,
+1. builds your projects against the real assemblies, in Release and in Debug,
+2. writes a trimmed copy of every assembly referenced that way to `Stubs/`, covering what either
+   build uses,
 3. adds one line to each of those projects, `<Import Project="Stubs\MinRef.props" />` - your
    `<Reference>` items stay exactly as they are,
 4. gitignores the reference folders that are inside the repository,
-5. rebuilds against the stubs alone and `verify`s the result against the real build, so a success
-   message means a machine without the real assemblies compiles exactly what you do.
+5. rebuilds against the stubs alone, in both configurations, and `verify`s each result against the
+   real build, so a success message means a machine without the real assemblies compiles exactly
+   what you do.
 
 It ends by printing the `git rm --cached` command for anything that was committed. Commit the rest.
 
@@ -158,6 +160,15 @@ come along too - C# takes default arguments from the most derived one. Structs k
 fields, events both accessors, delegates their signature, and C# 14 extension members the
 declarations the compiler binds them through.
 
+The Debug build is read as well as the Release one. `Debug.Assert(x.IsValid)` and `Debug.Print`
+are `[Conditional("DEBUG")]`: a Release build drops the call, arguments and all, yet the compiler
+still binds those arguments - so does `#if DEBUG` code in a Debug build. One thing no build shows: an
+enum used only as a number, `(int)Flags.Middle`, compiles to the number alone. If the stub build
+reports such a name missing, list it in a `--keep` file.
+
+Mixed-mode (C++/CLI) assemblies such as the Revit API are trimmed like any other: their native code
+is never kept, so the stub is plain IL.
+
 ## Verify
 
 ```
@@ -194,6 +205,13 @@ changes underneath you, a stub build still succeeds and you find out at runtime.
 
 Keep the real check by building against the real assemblies when they are present - the same step
 that regenerates the stubs. Your machine catches drift; everyone else gets a small repository.
+
+`init` drives the `dotnet` CLI. A project only Visual Studio's MSBuild.exe can build - T4 templates,
+binary `.resx` resources in an old-style project - is out of reach for now, and so are references
+added inside an MSBuild target rather than declared as items (a target that finds the game through
+Steam's library folders at build time): `init` reads the references MSBuild declares, before any
+target runs. It names such targets when it finds them; declaring the references in a top-level
+`ItemGroup` instead - a property can still compute the path - makes them visible.
 
 The trimmed assemblies are mechanically derived from the ones you point at: they keep the names and
 signatures you use and none of the code. That is far less than the original, and the same kind of

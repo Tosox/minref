@@ -41,6 +41,10 @@ namespace MinRef
             module.EntryPoint = null;
             module.Attributes &= ~ModuleAttributes.StrongNameSigned;
 
+            // A mixed-mode (C++/CLI) original has no native code left either: <Module> is empty and every
+            // kept body is IL. Saying so is what lets Cecil write it at all.
+            module.Attributes |= ModuleAttributes.ILOnly;
+
             // DeterministicMvid: the same surface gives the same bytes, so regenerating changes nothing in git.
             assembly.Write(path, new WriterParameters { DeterministicMvid = true });
         }
@@ -182,8 +186,18 @@ namespace MinRef
                     if (target is MethodDefinition overridden && !surface.Members.Contains(overridden))
                         method.Overrides.Remove(target);
 
+                if (method.IsNative || method.IsUnmanaged) MakeManaged(method);
                 if (method.HasBody) ReplaceBody(method);
             }
+        }
+
+        /// <summary>A C++/CLI method compiled to native code: it becomes IL, so it can get the same `throw null`.</summary>
+        private static void MakeManaged(MethodDefinition method)
+        {
+            method.IsNative = false;
+            method.IsUnmanaged = false;
+            method.IsIL = true;
+            method.IsManaged = true;
         }
 
         private static void Keep<T>(Collection<T> members, Surface surface) where T : IMemberDefinition

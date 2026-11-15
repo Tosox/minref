@@ -26,6 +26,9 @@ namespace MinRef
         /// <summary>For a replaced reference: the project it is replaced in, and the metadata it carried.</summary>
         public string Project;
         public Dictionary<string, string> Metadata = new Dictionary<string, string>();
+
+        /// <summary>Nothing in it is used, so no stub was written: in stub mode the reference is dropped.</summary>
+        public bool Unused;
     }
 
     /// <summary>
@@ -65,8 +68,13 @@ namespace MinRef
                 sb.AppendLine($"    <Content Remove=\"{Escape(probe)}\" />");
             }
 
-            foreach (var reference in references.Where(r => !r.IsPath))
+            foreach (var reference in references.Where(r => !r.IsPath && !r.Unused))
                 sb.AppendLine($"    <Reference Update=\"{Escape(reference.Identity)}\" HintPath=\"{Stub(reference)}\" Private=\"false\" />");
+
+            // Referenced but unused (RevitAPIMacros in The Building Coder): there is no stub to point at, and
+            // a reference left pointing at nothing is warning MSB3245 - an error under TreatWarningsAsErrors.
+            foreach (var reference in references.Where(r => !r.IsPath && r.Unused))
+                sb.AppendLine($"    <Reference Remove=\"{Escape(reference.Identity)}\" />");
 
             foreach (var reference in references.Where(r => r.IsPath))
             {
@@ -74,7 +82,7 @@ namespace MinRef
                 var metadata = string.Concat(reference.Metadata.Select(m => $" {m.Key}=\"{Escape(m.Value)}\""));
 
                 sb.AppendLine($"    <Reference Remove=\"{Escape(reference.Identity)}\" {project} />");
-                sb.AppendLine($"    <Reference Include=\"{Stub(reference)}\" Private=\"false\"{metadata} {project} />");
+                if (!reference.Unused) sb.AppendLine($"    <Reference Include=\"{Stub(reference)}\" Private=\"false\"{metadata} {project} />");
             }
             sb.AppendLine("  </ItemGroup>");
             sb.AppendLine();

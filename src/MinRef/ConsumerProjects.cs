@@ -16,6 +16,9 @@ namespace MinRef
         public bool MultiTargeted;
         public string TargetPath;
 
+        /// <summary>The Debug build's output, in a scratch directory, read as well; null when Debug does not build.</summary>
+        public string DebugTargetPath;
+
         /// <summary>The references it would lose in CI: files referenced by path, outside any package.</summary>
         public List<StubbedReference> References = new List<StubbedReference>();
 
@@ -181,6 +184,30 @@ namespace MinRef
             var hint = HintPath(XDocument.Load(project), identity);
             if (hint != null) return hint;
 
+            var document = PreprocessedProject(project);
+            return document == null ? null : HintPath(document, identity);
+        }
+
+        /// <summary>
+        /// References added inside a target exist only once the build runs, after the evaluation MinRef
+        /// reads, so init sees none of them (Mugnum/ValheimMods finds the game through Steam's library
+        /// folders at build time). Found here only so that failure can say why. The SDK's own targets
+        /// add references too, but from item lists (@(...)), never by name with a HintPath.
+        /// </summary>
+        public static List<(string Project, string Target)> ReferencesInTargets(IEnumerable<string> projects) =>
+            projects
+                .SelectMany(project => (PreprocessedProject(project)?.Descendants() ?? Enumerable.Empty<XElement>())
+                    .Where(e => e.Name.LocalName == "Reference" && !((string)e.Attribute("Include") ?? "@(").StartsWith("@("))
+                    .Where(e => e.Attribute("HintPath") != null || e.Elements().Any(h => h.Name.LocalName == "HintPath"))
+                    .Select(e => e.Ancestors().FirstOrDefault(a => a.Name.LocalName == "Target"))
+                    .Where(target => target != null)
+                    .Select(target => (project, (string)target.Attribute("Name"))))
+                .Distinct()
+                .ToList();
+
+        /// <summary>The project with every import inlined (`msbuild -pp`), read once per project.</summary>
+        private static XDocument PreprocessedProject(string project)
+        {
             if (!Preprocessed.TryGetValue(project, out var document))
             {
                 var file = Path.Combine(Path.GetTempPath(), "minref-pp-" + Guid.NewGuid().ToString("N") + ".xml");
@@ -198,7 +225,7 @@ namespace MinRef
                 Preprocessed[project] = document;
             }
 
-            return document == null ? null : HintPath(document, identity);
+            return document;
         }
 
         private static readonly Dictionary<string, XDocument> Preprocessed =

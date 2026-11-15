@@ -43,8 +43,19 @@ namespace MinRef
             var options = Without(Without(args, "--out"), ProjectOption);
             var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options));
             if (consumers.Count == 0)
+            {
+                var inTargets = ConsumerProjects.ReferencesInTargets(projects);
+                if (inTargets.Count > 0)
+                    return Fail("the references are added inside a target, which runs during the build - after the evaluation " +
+                                "MinRef reads, so it sees none of them:\n" +
+                                string.Concat(inTargets.GroupBy(r => r.Target).Select(g =>
+                                    $"         target {g.Key} in {string.Join(", ", g.Select(r => Path.GetFileName(r.Project)).Take(3))}" +
+                                    (g.Count() > 3 ? $" and {g.Count() - 3} more" : "") + "\n")) +
+                                "       Declare them outside the target, in a top-level ItemGroup (a property can still compute the path), and rerun init.");
+
                 return Fail("no project here references an assembly by HintPath, so there is nothing to stub. " +
                             "(Already switched? The real assemblies must be on disk for init to see them.)");
+            }
 
             var shared = consumers.GroupBy(c => c.TargetPath, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1);
             if (shared != null)
@@ -53,26 +64,36 @@ namespace MinRef
 
             // The real build: the baseline the stubs must reproduce, and what they are generated from.
             foreach (var project in consumers.Select(c => c.Project).Distinct())
-                if (!MSBuild.Build(project)) return 1;
+                if (!MSBuild.Build(project, "Release")) return 1;
 
             var unbuilt = consumers.FirstOrDefault(c => !File.Exists(c.TargetPath));
             if (unbuilt != null) return Fail($"{unbuilt.Project} built, but {unbuilt.TargetPath} is not there");
 
-            var code = Generate(consumers, stubs, options);
-            if (code != 0) return code;
+            var debug = ScratchDirectory();
+            try
+            {
+                BuildDebug(consumers, debug, restore: true);
 
-            // Wire the projects up.
-            var wired = WireUp(root, stubs, consumers);
-            if (wired != 0) return wired;
+                var code = Generate(consumers, stubs, options);
+                if (code != 0) return code;
 
-            var untracked = RepositoryFiles.IgnoredPaths(root, consumers.SelectMany(c => c.References).Select(r => r.File).Distinct()).ToList();
-            RepositoryFiles.AddToGitignore(Path.Combine(root, ".gitignore"), untracked);
+                // Wire the projects up.
+                var wired = WireUp(root, stubs, consumers);
+                if (wired != 0) return wired;
 
-            // Prove it.
-            if (!ProveStubBuild(consumers)) return 1;
+                var untracked = RepositoryFiles.IgnoredPaths(root, consumers.SelectMany(c => c.References).Select(r => r.File).Distinct()).ToList();
+                RepositoryFiles.AddToGitignore(Path.Combine(root, ".gitignore"), untracked);
 
-            PrintNextSteps(untracked);
-            return 0;
+                // Prove it.
+                if (!ProveStubBuild(consumers)) return 1;
+
+                PrintNextSteps(untracked);
+                return 0;
+            }
+            finally
+            {
+                DeleteQuietly(debug);
+            }
         }
 
         private static int WireUp(string root, string stubs, List<Consumer> consumers)
@@ -93,35 +114,42 @@ namespace MinRef
             return 0;
         }
 
-        /// <summary>Builds each project against the stubs alone, as CI will, and verifies it against its real build.</summary>
+        /// <summary>
+        /// Builds each project against the stubs alone, as CI will - in Release and, where it was read, in
+        /// Debug - and verifies each build against its real one.
+        /// </summary>
         private static bool ProveStubBuild(List<Consumer> consumers)
         {
-            var scratch = Path.Combine(Path.GetTempPath(), "minref-init-" + Guid.NewGuid().ToString("N"));
+            var scratch = ScratchDirectory();
             var failed = false;
+
+            var builds = consumers.Select(c => (Consumer: c, Configuration: "Release", Real: c.TargetPath))
+                .Concat(consumers.Where(c => c.DebugTargetPath != null).Select(c => (Consumer: c, Configuration: "Debug", Real: c.DebugTargetPath)))
+                .ToList();
 
             try
             {
-                for (var i = 0; i < consumers.Count; i++)
+                for (var i = 0; i < builds.Count; i++)
                 {
-                    var consumer = consumers[i];
+                    var (consumer, configuration, real) = builds[i];
                     var output = Path.Combine(scratch, i.ToString());
 
                     var extra = new List<string> { "-p:MinRefUseReal=false", "-o", output };
                     if (consumer.MultiTargeted) extra.AddRange(new[] { "-f", consumer.Framework });
-                    if (!MSBuild.Build(consumer.Project, extra.ToArray())) return false;
+                    if (!MSBuild.Build(consumer.Project, configuration, extra.ToArray())) return false;
 
                     Console.WriteLine();
                     var verified = Verifier.Run(new VerifyOptions
                     {
-                        Expected = consumer.TargetPath,
-                        Actual = Path.Combine(output, Path.GetFileName(consumer.TargetPath)),
+                        Expected = real,
+                        Actual = Path.Combine(output, Path.GetFileName(real)),
                     });
                     failed |= verified != 0;
                 }
             }
             finally
             {
-                try { Directory.Delete(scratch, true); } catch (IOException) { }
+                DeleteQuietly(scratch);
             }
 
             Console.WriteLine();
@@ -174,10 +202,60 @@ namespace MinRef
                 return 0;
             }
 
-            return Generate(consumers, stubs, options);
+            // Inside the Release build that triggered this, which has already restored.
+            var debug = ScratchDirectory();
+            try
+            {
+                BuildDebug(consumers, debug, restore: false);
+                return Generate(consumers, stubs, options);
+            }
+            finally
+            {
+                DeleteQuietly(debug);
+            }
         }
 
         // ----- shared -----
+
+        /// <summary>
+        /// The Debug build is read as well. [Conditional("DEBUG")] calls - Debug.Assert, Debug.Print - leave
+        /// nothing in a Release build, arguments included, yet the compiler still binds those arguments:
+        /// stubs read from Release alone failed to compile them (The Building Coder's Debug.Print calls).
+        /// The same goes for #if DEBUG code in a CI Debug build. Into a scratch directory: mods often build
+        /// both configurations straight into the mod folder, where Debug would overwrite the Release
+        /// output MinRef reads (HugsLib, LC-API). Best effort: a project that does not build in Debug
+        /// still gets stubs for Release.
+        /// </summary>
+        private static void BuildDebug(List<Consumer> consumers, string scratch, bool restore)
+        {
+            for (var i = 0; i < consumers.Count; i++)
+            {
+                var consumer = consumers[i];
+                var output = Path.Combine(scratch, i.ToString());
+
+                var args = new List<string> { "build", consumer.Project, "-c", "Debug", "-nologo", "-v", "q", "-o", output };
+                if (consumer.MultiTargeted) args.AddRange(new[] { "-f", consumer.Framework });
+                if (!restore) args.Add("--no-restore");
+
+                var built = Path.Combine(output, Path.GetFileName(consumer.TargetPath));
+                if (MSBuild.Dotnet(args).Code == 0 && File.Exists(built))
+                {
+                    consumer.DebugTargetPath = built;
+                    continue;
+                }
+
+                Console.Error.WriteLine($"warning: {Path.GetFileName(consumer.Project)} does not build in Debug; the stubs cover its Release build only");
+            }
+        }
+
+        private static string ScratchDirectory() => Path.Combine(Path.GetTempPath(), "minref-" + Guid.NewGuid().ToString("N"));
+
+        private static void DeleteQuietly(string directory)
+        {
+            try { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
 
         /// <summary>Generates the stubs, then the props and the saved options that depend on what was generated.</summary>
         private static int Generate(List<Consumer> consumers, string stubs, List<string> options)
@@ -200,7 +278,9 @@ namespace MinRef
                 foreach (var assembly in references.Select(r => r.Assembly).Distinct(StringComparer.OrdinalIgnoreCase))
                     generate.AddRange(new[] { "--target", assembly });
 
-            generate.AddRange(consumers.Select(c => c.TargetPath).Distinct(StringComparer.OrdinalIgnoreCase));
+            generate.AddRange(consumers.SelectMany(c => new[] { c.TargetPath, c.DebugTargetPath })
+                .Where(p => p != null && File.Exists(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase));
 
             var code = Program.Generate(generate, saveArgs: false);
             if (code != 0) return code;
@@ -211,6 +291,8 @@ namespace MinRef
                 .Select(g => g.First())
                 .OrderBy(r => r.Identity, StringComparer.OrdinalIgnoreCase)
                 .ToList();
+            foreach (var entry in entries)
+                entry.Unused = !File.Exists(Path.Combine(stubs, entry.Assembly + Program.ListingExtension));
             File.WriteAllText(Path.Combine(stubs, Program.PropsFile), PropsWriter.Write(entries));
 
             // How to regenerate: the options, and the projects to re-ask - never this machine's paths.
