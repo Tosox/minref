@@ -119,7 +119,9 @@ namespace MinRef
                 foreach (var reference in module.AssemblyReferences)
                 {
                     if (!Wanted(reference.Name, targets)) continue;
-                    result.Assemblies.Add($"{reference.Name} {reference.Version}");
+                    // The public key token too: a stub without it would bind to an unsigned assembly of the same name.
+                    var token = reference.PublicKeyToken?.Length > 0 ? BitConverter.ToString(reference.PublicKeyToken).Replace("-", "").ToLowerInvariant() : "null";
+                    result.Assemblies.Add($"{reference.Name} {reference.Version} {token}");
                 }
 
                 foreach (var type in module.GetTypeReferences())

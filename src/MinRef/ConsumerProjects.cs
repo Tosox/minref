@@ -1,0 +1,233 @@
+using Mono.Cecil;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Xml.Linq;
+
+namespace MinRef
+{
+    /// <summary>One consumer project at one target framework, as MSBuild evaluates it.</summary>
+    internal sealed class Consumer
+    {
+        public string Project;
+        public string Framework;
+        public bool MultiTargeted;
+        public string TargetPath;
+
+        /// <summary>The references it would lose in CI: files referenced by path, outside any package.</summary>
+        public List<StubbedReference> References = new List<StubbedReference>();
+
+        /// <summary>Where its built references were found - packages and framework - to resolve from, never to trim.</summary>
+        public List<string> SearchDirectories = new List<string>();
+    }
+
+    /// <summary>
+    /// Finds out from MSBuild what each project references, wherever those files live and however their
+    /// HintPaths are spelled - written directly, built from $(Properties), set in Directory.Build.props,
+    /// or the Include itself being the path.
+    /// </summary>
+    internal static class ConsumerProjects
+    {
+        /// <summary>Every project at every target framework, keeping only those with something to stub.</summary>
+        public static List<Consumer> Discover(IEnumerable<string> projects, string stubs, ICollection<string> targets)
+        {
+            var root = RepositoryFiles.RepositoryRoot(stubs);
+            var consumers = projects.SelectMany(p => Evaluate(root, stubs, p)).ToList();
+
+            if (targets.Count > 0)
+                foreach (var consumer in consumers)
+                    consumer.References.RemoveAll(r => !targets.Contains(r.Assembly));
+
+            // A project with nothing to stub at one framework may still need the stubs at another.
+            var used = new HashSet<string>(consumers.Where(c => c.References.Count > 0).Select(c => c.Project));
+            return consumers.Where(c => used.Contains(c.Project)).ToList();
+        }
+
+        /// <summary>
+        /// Where the built project found every reference, so their assemblies can be read without being
+        /// trimmed. Asked after a build, once restore has run.
+        /// </summary>
+        public static void ResolveSearchDirectories(Consumer consumer)
+        {
+            var args = new List<string>
+            {
+                "msbuild", consumer.Project, "-p:Configuration=Release", "-t:ResolveReferences",
+                "-p:BuildProjectReferences=false", "-getItem:ReferencePath", "-getProperty:TargetPath"
+            };
+            if (consumer.MultiTargeted) args.Add("-p:TargetFramework=" + consumer.Framework);
+
+            var result = MSBuild.Dotnet(args);
+            if (result.Code != 0) return;   // only a help for reading attributes; the build itself succeeded
+
+            consumer.SearchDirectories = MSBuild.Items(JsonDocument.Parse(result.Output).RootElement, "ReferencePath")
+                .Select(i => Path.GetDirectoryName(MSBuild.Metadata(i, "FullPath")))
+                .Where(d => !string.IsNullOrEmpty(d))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        // ----- evaluation -----
+
+        private static IEnumerable<Consumer> Evaluate(string root, string stubs, string project)
+        {
+            var outer = Query(project, null);
+
+            var frameworks = MSBuild.Property(outer, "TargetFrameworks");
+            if (MSBuild.Property(outer, "TargetFramework").Length == 0 && frameworks.Length > 0)
+            {
+                foreach (var each in frameworks.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    yield return ToConsumer(root, stubs, project, each, true, Query(project, each));
+                yield break;
+            }
+
+            yield return ToConsumer(root, stubs, project, Framework(outer), false, outer);
+        }
+
+        private static JsonElement Query(string project, string framework)
+        {
+            var args = new List<string>
+            {
+                "msbuild", project, "-p:Configuration=Release",
+                "-getProperty:TargetPath", "-getProperty:TargetFramework", "-getProperty:TargetFrameworks",
+                "-getProperty:TargetFrameworkVersion", "-getItem:Reference"
+            };
+            if (framework != null) args.Add("-p:TargetFramework=" + framework);
+
+            var result = MSBuild.Dotnet(args);
+            if (result.Code != 0) throw new InvalidOperationException($"could not evaluate {project}:\n{result.Output}");
+            return JsonDocument.Parse(result.Output).RootElement;
+        }
+
+        /// <summary>
+        /// The target framework moniker. An old-style (non-SDK) project has none, only
+        /// TargetFrameworkVersion - v4.7.2 is net472 - and those only ever target .NET Framework.
+        /// </summary>
+        private static string Framework(JsonElement json)
+        {
+            var framework = MSBuild.Property(json, "TargetFramework");
+            if (framework.Length > 0) return framework;
+
+            var version = MSBuild.Property(json, "TargetFrameworkVersion");
+            return version.Length > 0 ? "net" + version.TrimStart('v', 'V').Replace(".", "") : "";
+        }
+
+        private static Consumer ToConsumer(string root, string stubs, string project, string framework, bool multi, JsonElement json)
+        {
+            var consumer = new Consumer
+            {
+                Project = project,
+                Framework = framework,
+                MultiTargeted = multi,
+                TargetPath = MSBuild.Property(json, "TargetPath"),
+            };
+
+            foreach (var item in MSBuild.Items(json, "Reference"))
+            {
+                // A HintPath, or the Include itself as a path: <Reference Include="..\lib\*.dll" /> is one item per file.
+                var identity = MSBuild.Metadata(item, "Identity");
+                var hint = MSBuild.Metadata(item, "HintPath");
+                var isPath = hint.Length == 0 && IsAssemblyPath(identity);
+                if (isPath) hint = identity;
+                if (hint.Length == 0) continue;
+
+                var file = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(project), hint));
+                if (!File.Exists(file) || IsPackageCache(file) || RepositoryFiles.IsInside(file, stubs)) continue;
+
+                string assembly;
+                try { using (var a = AssemblyDefinition.ReadAssembly(file)) assembly = a.Name.Name; }
+                catch (BadImageFormatException) { continue; }
+                if (IsFramework(assembly)) continue;
+
+                consumer.References.Add(new StubbedReference
+                {
+                    Identity = identity,
+                    Assembly = assembly,
+                    Probe = Probe(root, stubs, file, WrittenHintPath(project, identity)),
+                    IsPath = isPath,
+                    Project = Path.GetFileNameWithoutExtension(project),
+                    Metadata = PropsWriter.CarriedMetadata
+                        .Select(name => (name, value: MSBuild.Metadata(item, name)))
+                        .Where(m => m.value.Length > 0)
+                        .ToDictionary(m => m.name, m => m.value),
+                    File = file,
+                });
+            }
+
+            return consumer;
+        }
+
+        // ----- where the real file is -----
+
+        /// <summary>
+        /// How MinRef.props finds the real file. A HintPath built from a property ($(GameDir)\...) is kept
+        /// as written, so it follows each machine's setting. Otherwise the resolved path is used: relative
+        /// to the props file when it is inside the repository, so it holds on every clone.
+        /// </summary>
+        private static string Probe(string root, string stubs, string file, string written)
+        {
+            if (written != null && written.TrimStart().StartsWith("$(")) return written.Trim();
+            if (!RepositoryFiles.IsInside(file, root)) return file;
+            return "$(MSBuildThisFileDirectory)" + RepositoryFiles.Relative(stubs, file);
+        }
+
+        /// <summary>
+        /// The HintPath as written, before evaluation: from the project file, or failing that from
+        /// whatever it imports (a Directory.Build.props, say), via MSBuild's preprocessed project.
+        /// </summary>
+        private static string WrittenHintPath(string project, string identity)
+        {
+            var hint = HintPath(XDocument.Load(project), identity);
+            if (hint != null) return hint;
+
+            if (!Preprocessed.TryGetValue(project, out var document))
+            {
+                var file = Path.Combine(Path.GetTempPath(), "minref-pp-" + Guid.NewGuid().ToString("N") + ".xml");
+                try
+                {
+                    document = MSBuild.Dotnet(new[] { "msbuild", project, "-p:Configuration=Release", "-pp:" + file }).Code == 0
+                        ? XDocument.Load(file)
+                        : null;
+                }
+                finally
+                {
+                    try { File.Delete(file); } catch (IOException) { }
+                }
+
+                Preprocessed[project] = document;
+            }
+
+            return document == null ? null : HintPath(document, identity);
+        }
+
+        private static readonly Dictionary<string, XDocument> Preprocessed =
+            new Dictionary<string, XDocument>(StringComparer.OrdinalIgnoreCase);
+
+        private static string HintPath(XDocument document, string identity) =>
+            document.Descendants()
+                .Where(e => e.Name.LocalName == "Reference" &&
+                            string.Equals((string)e.Attribute("Include"), identity, StringComparison.OrdinalIgnoreCase))
+                .Select(e => (string)e.Attribute("HintPath") ?? (string)e.Elements().FirstOrDefault(h => h.Name.LocalName == "HintPath"))
+                .FirstOrDefault(h => h != null);
+
+        // ----- what is never stubbed -----
+
+        /// <summary>
+        /// The base class library a target framework already provides; stubbing it would shadow the real
+        /// one. shortcut: name-based, so a third-party assembly named System.* is never stubbed; pass
+        /// --target if one ever needs to be.
+        /// </summary>
+        private static bool IsFramework(string assembly) =>
+            assembly == "mscorlib" || assembly == "netstandard" || assembly == "System" ||
+            assembly.StartsWith("System.", StringComparison.Ordinal) ||
+            assembly.StartsWith("Microsoft.", StringComparison.Ordinal);
+
+        /// <summary>packages.config-style HintPaths point into a restored packages folder, which CI restores too.</summary>
+        private static bool IsPackageCache(string file) =>
+            file.Split(Path.DirectorySeparatorChar).Any(part => part.Equals("packages", StringComparison.OrdinalIgnoreCase));
+
+        private static bool IsAssemblyPath(string include) =>
+            include.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || include.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+    }
+}
