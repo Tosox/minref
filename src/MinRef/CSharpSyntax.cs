@@ -43,6 +43,30 @@ namespace MinRef
             return "";
         }
 
+        // ----- operators -----
+
+        private static readonly Dictionary<string, string> Operators = new Dictionary<string, string>
+        {
+            ["op_Addition"] = "+", ["op_Subtraction"] = "-", ["op_Multiply"] = "*", ["op_Division"] = "/",
+            ["op_Modulus"] = "%", ["op_BitwiseAnd"] = "&", ["op_BitwiseOr"] = "|", ["op_ExclusiveOr"] = "^",
+            ["op_LeftShift"] = "<<", ["op_RightShift"] = ">>", ["op_Equality"] = "==", ["op_Inequality"] = "!=",
+            ["op_LessThan"] = "<", ["op_GreaterThan"] = ">", ["op_LessThanOrEqual"] = "<=", ["op_GreaterThanOrEqual"] = ">=",
+            ["op_UnaryNegation"] = "-", ["op_UnaryPlus"] = "+", ["op_LogicalNot"] = "!", ["op_OnesComplement"] = "~",
+            ["op_Increment"] = "++", ["op_Decrement"] = "--", ["op_True"] = "true", ["op_False"] = "false"
+        };
+
+        /// <summary>The C# token for an operator method's metadata name, or null if it is not one.</summary>
+        public static string Operator(string name) => Operators.TryGetValue(name, out var token) ? token : null;
+
+        /// <summary>C# only accepts these declared in pairs (CS0216), so one half drags in the other.</summary>
+        public static readonly Dictionary<string, string> PairedOperators = new Dictionary<string, string>
+        {
+            ["op_Equality"] = "op_Inequality", ["op_Inequality"] = "op_Equality",
+            ["op_LessThan"] = "op_GreaterThan", ["op_GreaterThan"] = "op_LessThan",
+            ["op_LessThanOrEqual"] = "op_GreaterThanOrEqual", ["op_GreaterThanOrEqual"] = "op_LessThanOrEqual",
+            ["op_True"] = "op_False", ["op_False"] = "op_True"
+        };
+
         // ----- names -----
 
         public static string Bare(string name)
@@ -71,15 +95,19 @@ namespace MinRef
             foreach (var g in parameters)
             {
                 var constraints = new List<string>();
+                // `unmanaged` is struct plus a ValueType constraint carrying modreq(UnmanagedType).
+                var unmanaged = g.Constraints.Any(c => c.ConstraintType is RequiredModifierType m &&
+                                                       m.ModifierType.FullName == "System.Runtime.InteropServices.UnmanagedType");
                 if (g.HasReferenceTypeConstraint) constraints.Add("class");
-                if (g.HasNotNullableValueTypeConstraint) constraints.Add("struct");
+                if (g.HasNotNullableValueTypeConstraint) constraints.Add(unmanaged ? "unmanaged" : "struct");
 
                 foreach (var c in g.Constraints)
                 {
-                    var name = TypeName(c.ConstraintType);
                     // Implied by struct, or meaningless as a constraint.
-                    if (name == "System.ValueType" || name == "System.Enum" || name == "object") continue;
-                    constraints.Add(name);
+                    var type = c.ConstraintType is IModifierType modified ? modified.ElementType : c.ConstraintType;
+                    var full = type.FullName;
+                    if (full == "System.ValueType" || full == "System.Enum" || full == "System.Object") continue;
+                    constraints.Add(TypeName(type));
                 }
 
                 if (g.HasDefaultConstructorConstraint && !g.HasNotNullableValueTypeConstraint) constraints.Add("new()");
@@ -99,6 +127,8 @@ namespace MinRef
                     return "ref " + TypeName(byRef.ElementType);
                 case GenericParameter generic:
                     return generic.Name;
+                case IModifierType modified:   // modreq/modopt (in, ref readonly, volatile) have no spelling of their own
+                    return TypeName(modified.ElementType);
                 case GenericInstanceType instance:
                     return Qualified(instance.ElementType, instance.GenericArguments.Select(TypeName).ToList());
             }
@@ -137,7 +167,10 @@ namespace MinRef
             var name = Bare(t.Name) + (arity > 0 ? "<" + string.Join(", ", arguments.Skip(outer)) + ">" : "");
 
             if (t.IsNested) return Qualified(t.DeclaringType, arguments.Take(outer).ToList()) + "." + name;
-            return t.Namespace.Length == 0 ? name : t.Namespace + "." + name;
+
+            // global::, because any namespace may hold a type that shadows one: Unity has a class named
+            // UnityEngine.Rendering.VirtualTexturing.System, so System.IDisposable inside it does not bind.
+            return "global::" + (t.Namespace.Length == 0 ? name : t.Namespace + "." + name);
         }
 
         private static int Arity(string name)

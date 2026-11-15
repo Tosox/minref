@@ -16,28 +16,38 @@ Usage:
   minref generate --refs <dir> --out <dir> [options] <assembly.dll> [assembly.dll ...]
   minref verify <expected.dll> <actual.dll> [--target <name>]...
 
-Init is the one-time switch for a repository that commits its reference assemblies. Run it in
-the repository root: it finds the projects referencing them, builds, writes Stubs/ beside the
-references, swaps the projects' references for one import of Stubs/MinRef.props, gitignores the
-references, and proves the switch by building against the stubs and verifying. Afterwards the
-real assemblies are used whenever present, the stubs otherwise, and every local Release build
-refreshes the stubs. Regenerate refreshes them by hand.
+Init is the one-time switch for projects that reference assemblies by HintPath - from a
+folder in the repository, a game install, anywhere. Run it in the repository root: it builds
+the projects, writes stubs for every assembly they reference that way to Stubs/, adds one
+import of Stubs/MinRef.props to each project, gitignores reference folders inside the
+repository, and proves the switch by building against the stubs alone and verifying. After
+that, a build uses the real assemblies when they are on disk and the stubs when they are not,
+and every local Release build refreshes the stubs. Regenerate refreshes them by hand. Init
+also takes --out (default Stubs), --project <csproj> (repeatable; only these projects) and the
+generate options below - though it works out frameworks, packages and sources itself.
 
 Generate is the underlying step: it reads your COMPILED assemblies to find what they use and
 writes stub sources and projects for the assemblies they use it from.
 
 Options for generate:
-  --refs <dir>        Directory holding the real assemblies. Required.
+  --refs <dir>        Directory holding real assemblies. Required; repeatable.
   --out <dir>         Where to write the generated projects. Required.
-  --target <name>     Assembly to stub, by assembly name (Assembly-CSharp, even when the
-                      file is hollowed.dll). Repeatable. Defaults to every assembly in --refs.
+  --search <dir>      Directory to resolve assemblies from without stubbing them (packages,
+                      the framework). Repeatable.
+  --target <name>     Assembly to stub, by the name inside the file, which can differ from
+                      the file name. Repeatable. Defaults to every assembly in --refs.
   --keep <file>       Extra members to keep, one per line, as Namespace.Type or
                       Namespace.Type::Member. For members reached by a computed name.
   --keep-base <name>  Full name of a base type outside the stubbed set to preserve.
                       Defaults to System.Attribute, System.Exception, System.EventArgs,
                       UnityEngine.MonoBehaviour, UnityEngine.StateMachineBehaviour.
-  --tfm <moniker>     Target framework for the generated projects. Default netstandard2.1.
+  --tfm <moniker>     Target framework for the generated projects; a;b to multi-target.
+                      Default netstandard2.1.
   --package <id:ver>  PackageReference to add to every generated project. Repeatable.
+  --restore-source <url>  Package source for every generated project. Repeatable.
+  --compile-reference <dll>  An assembly the stub projects compile against (framework,
+                      packages). Given these, speculative members that would not compile are
+                      left out, and framework bases and interfaces are kept. Repeatable.
   --no-project        Write only the .cs files, no .csproj.
   --no-nameof-scan    Do not recover members named through nameof.
 
@@ -99,20 +109,27 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
 
             // The saved paths are relative to the stubs directory.
             Environment.CurrentDirectory = Path.GetFullPath(directory);
-            return Generate(File.ReadAllLines(ArgsFile).Where(l => l.Length > 0).ToList());
+            var saved = File.ReadAllLines(ArgsFile).Where(l => l.Length > 0).ToList();
+
+            // Stubs made by init name the projects, not the assemblies: those are re-read on every run.
+            return saved.Contains(Initializer.ProjectOption)
+                ? Initializer.Regenerate(saved, Environment.CurrentDirectory)
+                : Generate(saved);
         }
 
-        public static int Generate(List<string> args)
+        /// <param name="saveArgs">False when the caller records its own way to regenerate (init).</param>
+        public static int Generate(List<string> args, bool saveArgs = true)
         {
             var options = GenerateOptions.Parse(args, out var error);
             if (options == null) return Fail(error);
 
-            var resolver = new ReferenceResolver(options.ReferencesDirectory);
+            var resolver = new ReferenceResolver(options.ReferencesDirectories, options.SearchDirectories);
+            var searched = string.Join(", ", options.ReferencesDirectories);
             var readParams = new ReaderParameters { AssemblyResolver = resolver };
 
-            if (resolver.Assemblies.Count == 0) return Fail($"no assemblies found in {options.ReferencesDirectory}");
+            if (resolver.Assemblies.Count == 0) return Fail($"no assemblies found in {searched}");
             var missing = options.Targets.FirstOrDefault(t => !resolver.Assemblies.ContainsKey(t));
-            if (missing != null) return Fail($"--target {missing}: no assembly of that name in {options.ReferencesDirectory}");
+            if (missing != null) return Fail($"--target {missing}: no assembly of that name in {searched}");
 
             // The references directory does double duty: it decides what counts as stubbable, and it is
             // where every signature, enum value and base type is read from.
@@ -136,20 +153,36 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
                 .OrderBy(g => g.Key, StringComparer.Ordinal)
                 .ToList();
             foreach (var group in groups) WriteAssembly(options, surface, stubs, projects, group);
+            RemoveStaleStubs(options.OutputDirectory, groups.Select(g => g.Key));
 
             if (options.WriteProjects)
-            {
-                var output = Path.GetFullPath(options.OutputDirectory);
-                var references = Path.GetRelativePath(output, Path.GetFullPath(options.ReferencesDirectory)).Replace('\\', '/');
-                var real = resolver.Assemblies.Values
-                    .OrderBy(a => a.Name.Name, StringComparer.Ordinal)
-                    .Select(a => new KeyValuePair<string, string>(a.Name.Name, Path.GetFileName(a.MainModule.FileName)));
+                foreach (var file in ProjectWriter.IsolationFiles)
+                    File.WriteAllText(Path.Combine(options.OutputDirectory, file), ProjectWriter.Isolation);
 
-                File.WriteAllText(Path.Combine(output, PropsFile), projects.WriteProps(references, real, groups.Select(g => g.Key)));
-                File.WriteAllLines(Path.Combine(output, ArgsFile), options.ToArgs(output));
-            }
+            if (options.WriteProjects && saveArgs)
+                File.WriteAllLines(Path.Combine(options.OutputDirectory, ArgsFile), options.ToArgs(options.OutputDirectory));
 
             return 0;
+        }
+
+        /// <summary>
+        /// A stub this run no longer needs would still be built - MinRef.props references Stubs/*/*.csproj.
+        /// Only directories whose project MinRef itself wrote are removed.
+        /// </summary>
+        private static void RemoveStaleStubs(string output, IEnumerable<string> current)
+        {
+            var keep = new HashSet<string>(current, StringComparer.OrdinalIgnoreCase);
+            foreach (var directory in Directory.GetDirectories(output))
+            {
+                var name = Path.GetFileName(directory);
+                var project = Path.Combine(directory, name + ".csproj");
+                if (keep.Contains(name) || !File.Exists(project)) continue;
+                var first = File.ReadLines(project).FirstOrDefault();
+                if (first == null || !first.StartsWith(ProjectWriter.Banner, StringComparison.Ordinal)) continue;
+
+                Directory.Delete(directory, true);
+                Console.WriteLine($"  {name,-28} removed (no longer used)");
+            }
         }
 
         /// <summary>Writes one assembly's stub source and project into its own directory and prints a summary line.</summary>

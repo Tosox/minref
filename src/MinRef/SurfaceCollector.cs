@@ -25,12 +25,34 @@ namespace MinRef
 
         private readonly IReadOnlyDictionary<string, AssemblyDefinition> _assemblies;
 
+        /// <summary>Full names of every type the stub projects compile against besides the stubs; null when unknown.</summary>
+        private readonly HashSet<string> _available;
+
         public SurfaceCollector(GenerateOptions options, HashSet<string> targets,
                                 IReadOnlyDictionary<string, AssemblyDefinition> assemblies)
         {
             _options = options;
             _targets = targets;
             _assemblies = assemblies;
+            _available = options.CompileReferences.Count == 0 ? null : AvailableTypes(options.CompileReferences);
+        }
+
+        private static HashSet<string> AvailableTypes(IEnumerable<string> files)
+        {
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var file in files.Where(File.Exists))
+            {
+                try
+                {
+                    using (var module = ModuleDefinition.ReadModule(file))
+                    {
+                        foreach (var type in module.GetTypes()) names.Add(type.FullName);
+                        foreach (var exported in module.ExportedTypes) names.Add(exported.FullName);   // facades forward
+                    }
+                }
+                catch (BadImageFormatException) { }
+            }
+            return names;
         }
 
         public Surface Collect(ReaderParameters readParams)
@@ -41,11 +63,13 @@ namespace MinRef
                 {
                     CollectInheritance(module);
                     CollectReferences(module);
+                    CollectNamedAttributeArguments(module);
                     if (_options.ScanNameof) CollectNameofTargets(module);
                 }
             }
 
             if (_options.KeepFile != null) ApplyKeepFile();
+            CollectConstantHolders();
 
             Close();
             IndexAccessors();
@@ -55,13 +79,20 @@ namespace MinRef
 
         // ----- seeds -----
 
+        /// <summary>
+        /// The whole target base chain, not just the direct base: an override of a method declared two
+        /// levels up (Thing : Entity, overriding Entity.Tick) needs that declaration as much as any.
+        /// </summary>
         private void CollectInheritance(ModuleDefinition module)
         {
             foreach (var td in module.GetTypes())
             {
-                if (Resolve(td.BaseType) is TypeDefinition b) _inherited.Add(b);
                 foreach (var i in td.Interfaces)
                     if (Resolve(i.InterfaceType) is TypeDefinition id) _inherited.Add(id);
+
+                for (var b = Resolve(td.BaseType); b != null && _inherited.Add(b); b = Resolve(b.BaseType))
+                    foreach (var i in b.Interfaces)
+                        if (Resolve(i.InterfaceType) is TypeDefinition id) _inherited.Add(id);
             }
         }
 
@@ -72,9 +103,71 @@ namespace MinRef
             foreach (var mr in module.GetMemberReferences())
             {
                 if (Resolve(mr.DeclaringType) == null) continue;
-                try { AddMember(mr.Resolve() as IMemberDefinition); }
+                try
+                {
+                    var member = mr.Resolve() as IMemberDefinition;
+                    if (member != null) _surface.Referenced.Add(member);
+                    AddMember(member);
+                }
                 catch (AssemblyResolutionException) { }
             }
+        }
+
+        /// <summary>
+        /// [ServerRpc(RequireOwnership = false)] names the property in the attribute blob and emits no
+        /// member reference, so a stub attribute without it does not compile. These are real uses.
+        /// </summary>
+        private void CollectNamedAttributeArguments(ModuleDefinition module)
+        {
+            foreach (var attribute in AllAttributes(module))
+            {
+                if (!(Resolve(attribute.AttributeType) is TypeDefinition type)) continue;
+                try
+                {
+                    var names = attribute.Properties.Select(p => p.Name).Concat(attribute.Fields.Select(f => f.Name));
+                    foreach (var name in names)
+                        foreach (var member in NamedMembersUpTheChain(type, name))
+                        {
+                            _surface.Referenced.Add(member);
+                            AddMember(member);
+                        }
+                }
+                catch (AssemblyResolutionException) { }   // an enum argument whose type is nowhere on disk
+            }
+        }
+
+        /// <summary>A property or field by name, on the attribute or a base it inherits it from; setters for properties.</summary>
+        private IEnumerable<IMemberDefinition> NamedMembersUpTheChain(TypeDefinition type, string name)
+        {
+            foreach (var t in new[] { type }.Concat(BaseChain(type)))
+            {
+                var property = t.Properties.FirstOrDefault(p => p.Name == name);
+                if (property != null) return new IMemberDefinition[] { property.SetMethod, property.GetMethod }.Where(m => m != null);
+                var field = t.Fields.FirstOrDefault(f => f.Name == name);
+                if (field != null) return new[] { field };
+            }
+            return Enumerable.Empty<IMemberDefinition>();
+        }
+
+        private static IEnumerable<CustomAttribute> AllAttributes(ModuleDefinition module)
+        {
+            var providers = new List<ICustomAttributeProvider> { module.Assembly, module };
+            foreach (var type in module.GetTypes())
+            {
+                providers.Add(type);
+                providers.AddRange(type.GenericParameters);
+                providers.AddRange(type.Fields);
+                providers.AddRange(type.Properties);
+                providers.AddRange(type.Events);
+                foreach (var method in type.Methods)
+                {
+                    providers.Add(method);
+                    providers.Add(method.MethodReturnType);
+                    providers.AddRange(method.Parameters);
+                    providers.AddRange(method.GenericParameters);
+                }
+            }
+            return providers.Where(p => p.HasCustomAttributes).SelectMany(p => p.CustomAttributes);
         }
 
         /// <summary>
@@ -103,18 +196,84 @@ namespace MinRef
                     foreach (var name in names)
                         AddNamedMembers(td, name);
             }
+
+            foreach (var type in module.GetTypes()) CollectAttributeNameofTargets(type);
+        }
+
+        /// <summary>
+        /// The same pairing for attribute arguments, where nameof is just as invisible:
+        /// [HarmonyPatch(typeof(X), nameof(X.Y))]. Harmony also splits the pair across attributes - typeof
+        /// on the class, the name on it or on a method - so a type and all its members' attributes are
+        /// paired as one.
+        /// </summary>
+        private void CollectAttributeNameofTargets(TypeDefinition type)
+        {
+            var attributes = type.CustomAttributes
+                .Concat(type.Methods.SelectMany(m => m.CustomAttributes))
+                .Concat(type.Fields.SelectMany(f => f.CustomAttributes))
+                .Concat(type.Properties.SelectMany(p => p.CustomAttributes));
+
+            var types = new List<TypeDefinition>();
+            var names = new List<string>();
+            foreach (var attribute in attributes)
+            {
+                try
+                {
+                    foreach (var argument in attribute.ConstructorArguments
+                                 .Concat(attribute.Properties.Select(p => p.Argument))
+                                 .Concat(attribute.Fields.Select(f => f.Argument)))
+                        CollectArgument(argument.Value, types, names);
+                }
+                catch (AssemblyResolutionException) { }   // an enum argument whose type is nowhere on disk
+            }
+
+            foreach (var td in types)
+                foreach (var name in names)
+                    AddNamedMembers(td, name);
+        }
+
+        private void CollectArgument(object value, List<TypeDefinition> types, List<string> names)
+        {
+            switch (value)
+            {
+                case TypeReference tr when Resolve(tr) is TypeDefinition td: types.Add(td); break;
+                case string s: names.Add(s); break;
+                case CustomAttributeArgument boxed: CollectArgument(boxed.Value, types, names); break;
+                case CustomAttributeArgument[] array:
+                    foreach (var element in array) CollectArgument(element.Value, types, names);
+                    break;
+            }
         }
 
         private void AddNamedMembers(TypeDefinition type, string name)
         {
-            foreach (var m in type.Methods.Where(x => x.Name == name)) AddMember(m);
-            foreach (var f in type.Fields.Where(x => x.Name == name)) AddMember(f);
+            foreach (var m in type.Methods.Where(x => x.Name == name)) AddSurplus(m);
+            foreach (var f in type.Fields.Where(x => x.Name == name)) AddSurplus(f);
             foreach (var p in type.Properties.Where(x => x.Name == name))
             {
-                AddMember(p.GetMethod);
-                AddMember(p.SetMethod);
+                AddSurplus(p.GetMethod);
+                AddSurplus(p.SetMethod);
             }
         }
+
+        /// <summary>
+        /// A const is inlined, so a type used only for one (TreeOpenMasks.ThingFilter) leaves no reference
+        /// at all - not even to the type. Public static classes declaring public consts are carried whole,
+        /// since nothing could tell which a consumer read. Static only: a static class drags in no base
+        /// hierarchy, where sweeping every const-holding type quadrupled a game assembly's stubs.
+        /// shortcut: a const on a non-static type nothing else references is still missed (loud: the
+        /// consumer stops compiling); --keep covers it.
+        /// </summary>
+        private void CollectConstantHolders()
+        {
+            foreach (var assembly in _targets.Where(_assemblies.ContainsKey).Select(t => _assemblies[t]))
+                foreach (var type in assembly.MainModule.GetTypes())
+                    if (type.IsAbstract && type.IsSealed && IsVisible(type) && type.Fields.Any(f => f.HasConstant && f.IsPublic))
+                        AddType(type);
+        }
+
+        private static bool IsVisible(TypeDefinition type) =>
+            type.IsNested ? type.IsNestedPublic && IsVisible(type.DeclaringType) : type.IsPublic;
 
         /// <summary>
         /// Lines of "Namespace.Type" or "Namespace.Type::Member". Nested types take either separator.
@@ -179,7 +338,7 @@ namespace MinRef
 
             if (_inherited.Contains(td))
                 foreach (var m in td.Methods)
-                    if (m.IsPublic || m.IsFamily || m.IsFamilyOrAssembly) AddMember(m);
+                    if (m.IsPublic || m.IsFamily || m.IsFamilyOrAssembly) AddSurplus(m);
 
             var inheritedAbstracts = BaseChain(td).SelectMany(b => b.Methods)
                 .Where(m => m.IsAbstract && _surface.Members.Contains(m)).ToList();
@@ -195,6 +354,9 @@ namespace MinRef
                     foreach (var p in md.Parameters) AddType(p.ParameterType);
                     AddConstraints(md.GenericParameters);
                     AddMember(Overridden(md));
+                    if (md.IsSpecialName && CSharpSyntax.PairedOperators.TryGetValue(md.Name, out var partner))
+                        foreach (var other in md.DeclaringType.Methods.Where(o => o.Name == partner && SameShape(o, md, ignoreName: true)))
+                            AddMember(other);
                     if (md.IsAbstract && !md.DeclaringType.IsInterface)
                         foreach (var td in _surface.Types.ToList()) AddImplementation(td, md);
                     break;
@@ -242,8 +404,8 @@ namespace MinRef
         /// Name, arity and parameter types - except where the base's parameter is generic, since a
         /// generic base's type arguments are not substituted. Close enough to tell overloads apart.
         /// </summary>
-        private static bool SameShape(MethodDefinition a, MethodDefinition b) =>
-            a.Name == b.Name &&
+        private static bool SameShape(MethodDefinition a, MethodDefinition b, bool ignoreName = false) =>
+            (ignoreName || a.Name == b.Name) &&
             a.GenericParameters.Count == b.GenericParameters.Count &&
             a.Parameters.Count == b.Parameters.Count &&
             a.Parameters.Zip(b.Parameters, (x, y) =>
@@ -310,6 +472,39 @@ namespace MinRef
                 if (td != null && _surface.Types.Add(td)) _typeQueue.Enqueue(td);
         }
 
+        /// <summary>
+        /// A member added on speculation - a whole inherited type, a nameof guess - rather than because
+        /// the consumer references it. Its value is that it costs nothing, which stops being true when its
+        /// signature names a type the stubs cannot compile against (Unity's Span overloads on net472).
+        /// The consumer never uses such a member: it could not have compiled if it did.
+        /// </summary>
+        private void AddSurplus(IMemberDefinition m)
+        {
+            if (m != null && IsCompilable(m)) AddMember(m);
+        }
+
+        public bool IsCompilable(IMemberDefinition member)
+        {
+            if (_available == null) return true;
+
+            IEnumerable<TypeReference> signature;
+            switch (member)
+            {
+                case MethodDefinition md:
+                    signature = new[] { md.ReturnType }.Concat(md.Parameters.Select(p => p.ParameterType))
+                        .Concat(md.GenericParameters.SelectMany(g => g.Constraints).Select(c => c.ConstraintType));
+                    break;
+                case FieldDefinition fd:
+                    signature = new[] { fd.FieldType };
+                    break;
+                default:
+                    return true;
+            }
+
+            return signature.SelectMany(t => t.NamedTypes())
+                .All(t => Resolve(t) != null || _available.Contains(t.FullName));
+        }
+
         private void AddMember(IMemberDefinition m)
         {
             if (m == null || !IsTarget(m.DeclaringType)) return;
@@ -326,6 +521,22 @@ namespace MinRef
         /// the engine, whatever the consumer gets from packages - is deliberately left unresolved, so a
         /// missing dependency never turns into a crash.
         /// </summary>
+        /// <summary>
+        /// Any type, target or not, for reading the shape of something the stubs only name - a framework
+        /// interface a stub type keeps. Null if it is nowhere on disk, or if the stubs could not compile
+        /// against it.
+        /// </summary>
+        /// <summary>Whether the stub projects' compile references are known - required before keeping anything foreign.</summary>
+        public bool KnowsAvailability => _available != null;
+
+        public TypeDefinition ResolveForeign(TypeReference t)
+        {
+            var element = t.GetElementType();
+            if (_available != null && !_available.Contains(element.FullName)) return null;
+            try { return element.Resolve(); }
+            catch (AssemblyResolutionException) { return null; }
+        }
+
         public TypeDefinition Resolve(TypeReference t)
         {
             if (t == null || !(t.ScopeAssembly() is string assembly) || !_targets.Contains(assembly)) return null;

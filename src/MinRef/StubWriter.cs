@@ -94,13 +94,30 @@ namespace MinRef
             if (initializer.Length > 0 && !t.IsValueType && !t.IsInterface && !InstanceConstructors(t).Any())
                 sb.AppendLine($"{inner}protected {Bare(t.Name)}(){initializer} => throw null;");
 
-            // A stub type still has to satisfy every interface it declares. The interface stubs carry
-            // only the members we use, so explicitly implementing exactly those is enough - and explicit
-            // implementations never collide with anything already emitted.
+            // A stub type still has to satisfy every interface it declares. A target interface's stub
+            // carries only the members we use, so explicitly implementing exactly those is enough; a
+            // framework interface is implemented whole. Explicit implementations never collide with
+            // anything already emitted.
             if (!t.IsInterface)
-                foreach (var iface in TargetInterfaces(t).OrderBy(i => i.FullName, StringComparer.Ordinal))
-                    foreach (var member in MembersOf(iface))
-                        EmitExplicitImplementation(sb, iface, member, inner, declared);
+                foreach (var iface in Interfaces(t).OrderBy(i => TypeName(i.Reference), StringComparer.Ordinal))
+                {
+                    var context = iface.Reference as GenericInstanceType;
+                    var name = TypeName(iface.Reference);
+                    if (iface.Foreign)
+                    {
+                        foreach (var p in iface.Definition.Properties.Where(p => IsAbstractInstance(p.GetMethod ?? p.SetMethod)))
+                            EmitExplicitProperty(sb, name, p, context, inner);
+                        foreach (var e in iface.Definition.Events.Where(e => IsAbstractInstance(e.AddMethod ?? e.RemoveMethod)))
+                            sb.AppendLine($"{inner}event {TypeName(e.EventType.Substitute(context))} {name}.{e.Name} {{ add => throw null; remove => throw null; }}");
+                        foreach (var m in iface.Definition.Methods.Where(m => !m.IsSpecialName && IsAbstractInstance(m)))
+                            EmitExplicitMethod(sb, name, m, context, inner);
+                    }
+                    else
+                    {
+                        foreach (var member in MembersOf(iface.Definition))
+                            EmitExplicitImplementation(sb, name, member, context, inner, declared);
+                    }
+                }
 
             foreach (var nested in _surface.Types
                          .Where(n => n.DeclaringType == t)
@@ -143,11 +160,12 @@ namespace MinRef
             var bases = new List<string>();
 
             if (t.BaseType != null && !t.IsValueType &&
-                (_collector.Resolve(t.BaseType) != null || _options.KeptBases.Contains(t.BaseType.FullName)))
+                (_collector.Resolve(t.BaseType) != null || _options.KeptBases.Contains(t.BaseType.FullName) || IsKeepableForeignBase(t)))
                 bases.Add(TypeName(t.BaseType));
 
             foreach (var i in t.Interfaces)
-                if (_collector.Resolve(i.InterfaceType) != null) bases.Add(TypeName(i.InterfaceType));
+                if (_collector.Resolve(i.InterfaceType) != null || KeepableForeign(i.InterfaceType) != null)
+                    bases.Add(TypeName(i.InterfaceType));
 
             return bases;
         }
@@ -180,7 +198,7 @@ namespace MinRef
         {
             if (f.Name == "value__") return;
 
-            var modifiers = Access(f);
+            var modifiers = Visibility(f);
             if (modifiers == null) return;
 
             // A const is inlined into the caller, so its value is part of the contract.
@@ -198,7 +216,7 @@ namespace MinRef
         private void EmitProperty(StringBuilder sb, PropertyDefinition p, string indent)
         {
             var accessor = p.GetMethod ?? p.SetMethod;
-            var modifiers = Access(accessor);
+            var modifiers = Visibility(accessor) ?? Visibility(p.GetMethod == accessor ? p.SetMethod : p.GetMethod);
             if (modifiers == null) return;
 
             modifiers = p.DeclaringType.IsInterface ? "" : modifiers + Inheritance(accessor) + " ";
@@ -208,14 +226,19 @@ namespace MinRef
             if (p.GetMethod != null) parts.Add(declarationOnly ? "get;" : "get => throw null;");
             if (p.SetMethod != null) parts.Add(declarationOnly ? "set;" : "set => throw null;");
 
-            sb.AppendLine($"{indent}{modifiers}{TypeName(p.PropertyType)} {p.Name} {{ {string.Join(" ", parts)} }}");
+            // An indexer is a property with parameters; its metadata name is Item unless renamed, and a
+            // rename has to be kept or the accessors a consumer calls change name.
+            if (p.HasParameters && p.Name != "Item")
+                sb.AppendLine($"{indent}[global::System.Runtime.CompilerServices.IndexerName(\"{p.Name}\")]");
+            var name = p.HasParameters ? $"this[{string.Join(", ", p.Parameters.Select(x => Parameter(x, false)))}]" : p.Name;
+            sb.AppendLine($"{indent}{modifiers}{TypeName(p.PropertyType)} {name} {{ {string.Join(" ", parts)} }}");
         }
 
         /// <summary>Accessor form rather than field-like, so static, virtual and override events all read the same.</summary>
         private void EmitEvent(StringBuilder sb, EventDefinition e, string indent)
         {
             var accessor = e.AddMethod ?? e.RemoveMethod;
-            var modifiers = Access(accessor);
+            var modifiers = Visibility(accessor) ?? Visibility(e.RemoveMethod);
             if (modifiers == null) return;
 
             if (e.DeclaringType.IsInterface)
@@ -230,7 +253,7 @@ namespace MinRef
 
         private void EmitMethod(StringBuilder sb, MethodDefinition m, string indent)
         {
-            var modifiers = Access(m);
+            var modifiers = Visibility(m);
             if (modifiers == null) return;
 
             var parameters = ParameterList(m);
@@ -250,45 +273,83 @@ namespace MinRef
                 return;
             }
 
+            // Emitted as a method named op_Subtraction, it compiles - and `a - b` still does not.
+            if (m.IsSpecialName && m.IsStatic && Operator(m.Name) is string token)
+            {
+                sb.AppendLine($"{indent}public static {TypeName(m.ReturnType)} operator {token}({parameters}){tail}");
+                return;
+            }
+
             modifiers = m.DeclaringType.IsInterface ? "" : modifiers + Inheritance(m) + " ";
             sb.AppendLine($"{indent}{modifiers}{TypeName(m.ReturnType)} {m.Name}" +
                           $"{GenericParameters(m.GenericParameters)}({parameters})" +
                           $"{Constraints(m.GenericParameters)}{tail}");
         }
 
-        private void EmitExplicitImplementation(StringBuilder sb, TypeDefinition iface, IMemberDefinition member, string indent,
-                                                HashSet<IMemberDefinition> declared)
+        private void EmitExplicitImplementation(StringBuilder sb, string name, IMemberDefinition member, GenericInstanceType context,
+                                                string indent, HashSet<IMemberDefinition> declared)
         {
             if (!(member is MethodDefinition method)) return;
-            var name = TypeName(iface);
 
             if (_surface.PropertyOf.TryGetValue(method, out var p))
             {
-                if (!declared.Add(p)) return;
-                var parts = new List<string>();
-                if (p.GetMethod != null) parts.Add("get => throw null;");
-                if (p.SetMethod != null) parts.Add("set => throw null;");
-                sb.AppendLine($"{indent}{TypeName(p.PropertyType)} {name}.{p.Name} {{ {string.Join(" ", parts)} }}");
+                if (declared.Add(p)) EmitExplicitProperty(sb, name, p, context, indent);
             }
             else if (_surface.EventOf.TryGetValue(method, out var e))
             {
-                if (!declared.Add(e)) return;
-                sb.AppendLine($"{indent}event {TypeName(e.EventType)} {name}.{e.Name} {{ add => throw null; remove => throw null; }}");
+                if (declared.Add(e))
+                    sb.AppendLine($"{indent}event {TypeName(e.EventType.Substitute(context))} {name}.{e.Name} {{ add => throw null; remove => throw null; }}");
             }
-            else
-            {
-                sb.AppendLine($"{indent}{TypeName(method.ReturnType)} {name}.{method.Name}" +
-                              $"{GenericParameters(method.GenericParameters)}({ParameterList(method)}) => throw null;");
-            }
+            else EmitExplicitMethod(sb, name, method, context, indent);
         }
 
+        private void EmitExplicitProperty(StringBuilder sb, string name, PropertyDefinition p, GenericInstanceType context, string indent)
+        {
+            var parts = new List<string>();
+            if (p.GetMethod != null) parts.Add("get => throw null;");
+            if (p.SetMethod != null) parts.Add("set => throw null;");
+            var member = p.HasParameters ? $"this[{ExplicitParameters(p.Parameters, context)}]" : p.Name;
+            sb.AppendLine($"{indent}{TypeName(p.PropertyType.Substitute(context))} {name}.{member} {{ {string.Join(" ", parts)} }}");
+        }
+
+        private void EmitExplicitMethod(StringBuilder sb, string name, MethodDefinition m, GenericInstanceType context, string indent) =>
+            sb.AppendLine($"{indent}{TypeName(m.ReturnType.Substitute(context))} {name}.{m.Name}" +
+                          $"{GenericParameters(m.GenericParameters)}({ExplicitParameters(m.Parameters, context)}) => throw null;");
+
+        /// <summary>No defaults: on an explicit implementation they are meaningless (CS1066).</summary>
+        private static string ExplicitParameters(IEnumerable<ParameterDefinition> parameters, GenericInstanceType context) =>
+            string.Join(", ", parameters.Select(p =>
+            {
+                var type = p.ParameterType.Substitute(context);
+                var prefix = p.CustomAttributes.Any(a => a.AttributeType.Name == "ParamArrayAttribute") ? "params " : "";
+                if (type is ByReferenceType byRef)
+                {
+                    prefix += p.IsOut ? "out " : p.IsIn ? "in " : "ref ";
+                    type = byRef.ElementType;
+                }
+                return prefix + TypeName(type) + " " + Escape(p.Name);
+            }));
+
+        private static bool IsAbstractInstance(MethodDefinition m) => m != null && !m.IsStatic && m.IsAbstract;
+
         // ----- helpers -----
+
+        /// <summary>
+        /// The member's own access - or public, for one the consumer references though it could not see
+        /// it: a publicized reference (Publicize="true", Krafs.Publicizer) compiles against private members,
+        /// so the stub has to offer them. Direct references only; a speculative overload made public could
+        /// change which one a call binds to.
+        /// </summary>
+        private string Visibility(MethodDefinition m) =>
+            m == null ? null : Access(m) ?? (_surface.Referenced.Contains(m) ? "public" : null);
+
+        private string Visibility(FieldDefinition f) => Access(f) ?? (_surface.Referenced.Contains(f) ? "public" : null);
 
         private IEnumerable<IMemberDefinition> MembersOf(TypeDefinition t) =>
             _surface.Members.Where(m => m.DeclaringType == t).OrderBy(m => m.Name, StringComparer.Ordinal);
 
         private IEnumerable<MethodDefinition> InstanceConstructors(TypeDefinition t) =>
-            MembersOf(t).OfType<MethodDefinition>().Where(m => m.IsConstructor && !m.IsStatic && Access(m) != null);
+            MembersOf(t).OfType<MethodDefinition>().Where(m => m.IsConstructor && !m.IsStatic && Visibility(m) != null);
 
         /// <summary>
         /// The ": base(...)" a constructor needs when the base stub declares constructors but none callable
@@ -311,23 +372,77 @@ namespace MinRef
         }
 
         /// <summary>Every target interface a type implements, directly or through other interfaces.</summary>
-        private HashSet<TypeDefinition> TargetInterfaces(TypeDefinition t)
+        /// <summary>
+        /// Every interface a type implements, directly or through other interfaces, as the type names it
+        /// (IList&lt;Thing&gt;, not IList`1): target interfaces, and framework ones the stubs can implement.
+        /// </summary>
+        private List<(TypeDefinition Definition, TypeReference Reference, bool Foreign)> Interfaces(TypeDefinition t)
         {
-            var seen = new HashSet<TypeDefinition>();
-            var stack = new Stack<TypeDefinition>();
+            var result = new List<(TypeDefinition, TypeReference, bool)>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var queue = new Queue<TypeReference>(t.Interfaces.Select(i => i.InterfaceType));
 
-            foreach (var i in t.Interfaces)
-                if (_collector.Resolve(i.InterfaceType) is TypeDefinition id) stack.Push(id);
-
-            while (stack.Count > 0)
+            while (queue.Count > 0)
             {
-                var current = stack.Pop();
-                if (!seen.Add(current)) continue;
-                foreach (var i in current.Interfaces)
-                    if (_collector.Resolve(i.InterfaceType) is TypeDefinition id) stack.Push(id);
+                var reference = queue.Dequeue();
+                var definition = _collector.Resolve(reference);
+                var foreign = definition == null;
+                if (foreign) definition = KeepableForeign(reference);
+                if (definition == null || !seen.Add(TypeName(reference))) continue;
+
+                result.Add((definition, reference, foreign));
+                foreach (var i in definition.Interfaces)
+                    queue.Enqueue(i.InterfaceType.Substitute(reference as GenericInstanceType));
             }
 
-            return seen;
+            return result;
+        }
+
+        private static readonly HashSet<string> ImplicitBases = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "System.Object", "System.ValueType", "System.Enum", "System.Delegate", "System.MulticastDelegate"
+        };
+
+        /// <summary>
+        /// A base outside the stubbed set is kept when the stub projects are known to compile against it
+        /// (ScriptableObject, from the engine's package): dropping it breaks conversions and constraints
+        /// (Object.Instantiate&lt;T&gt; where T : Object) and every override of its virtuals. Only a base a
+        /// stub can actually derive from: not sealed, an accessible parameterless constructor, and no
+        /// abstract member left for a concrete stub to implement.
+        /// </summary>
+        private bool IsKeepableForeignBase(TypeDefinition t)
+        {
+            if (!_collector.KnowsAvailability || ImplicitBases.Contains(t.BaseType.GetElementType().FullName)) return false;
+
+            var definition = _collector.ResolveForeign(t.BaseType);
+            if (definition == null || !definition.IsClass || definition.IsSealed || !(definition.IsPublic || definition.IsNestedPublic))
+                return false;
+
+            var constructible = definition.Methods.Any(m => m.IsConstructor && !m.IsStatic && !m.HasParameters &&
+                                                            (m.IsPublic || m.IsFamily || m.IsFamilyOrAssembly));
+            if (!constructible) return false;
+            if (t.IsAbstract) return true;
+
+            for (var d = definition; d != null; d = d.BaseType == null ? null : _collector.ResolveForeign(d.BaseType))
+                if (d.Methods.Any(m => m.IsAbstract)) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// A framework interface (IEnumerable&lt;T&gt;, IDisposable, IEquatable&lt;T&gt;...) is kept on the stub
+        /// when its definition can be read and every member it requires would compile - dropping it breaks
+        /// conversions and foreach. Null when it cannot be kept.
+        /// </summary>
+        private TypeDefinition KeepableForeign(TypeReference reference)
+        {
+            if (_collector.Resolve(reference) != null) return null;
+            var definition = _collector.ResolveForeign(reference);
+            if (definition == null || !definition.IsInterface || !(definition.IsPublic || definition.IsNestedPublic)) return null;
+
+            var required = definition.Methods.Where(IsAbstractInstance);
+            return required.All(_collector.IsCompilable) && definition.Interfaces.All(i => KeepableForeign(i.InterfaceType) != null || _collector.Resolve(i.InterfaceType) != null)
+                ? definition
+                : null;
         }
 
         /// <summary>Interface members and abstract class members are declared without a body; abstract has no meaning on a struct.</summary>

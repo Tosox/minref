@@ -23,6 +23,31 @@ namespace MinRef
         }
 
         /// <summary>
+        /// A type from a generic type's own signatures, with that type's parameters replaced by the
+        /// arguments of <paramref name="context"/>: IList&lt;T&gt;'s T this[int] read through IList&lt;Thing&gt;
+        /// is Thing this[int]. Method-level parameters are left alone. Null context: unchanged.
+        /// </summary>
+        public static TypeReference Substitute(this TypeReference type, GenericInstanceType context)
+        {
+            if (context == null) return type;
+            switch (type)
+            {
+                case GenericParameter gp when gp.Type == GenericParameterType.Type && gp.Position < context.GenericArguments.Count:
+                    return context.GenericArguments[gp.Position];
+                case GenericInstanceType instance:
+                    var copy = new GenericInstanceType(instance.ElementType);
+                    foreach (var argument in instance.GenericArguments) copy.GenericArguments.Add(argument.Substitute(context));
+                    return copy;
+                case ArrayType array:
+                    return new ArrayType(array.ElementType.Substitute(context), array.Rank);
+                case ByReferenceType byRef:
+                    return new ByReferenceType(byRef.ElementType.Substitute(context));
+                default:
+                    return type;
+            }
+        }
+
+        /// <summary>
         /// The named types a signature type is built from: arrays, by-refs and pointers peeled off,
         /// generic instances split into their arguments and then their definition. Generic parameters
         /// name no type and are skipped.

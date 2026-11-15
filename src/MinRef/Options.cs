@@ -7,7 +7,20 @@ namespace MinRef
 {
     internal sealed class GenerateOptions
     {
-        public string ReferencesDirectory;
+        /// <summary>Directories holding the real assemblies: where signatures are read from, and what may be stubbed.</summary>
+        public List<string> ReferencesDirectories = new List<string>();
+
+        /// <summary>
+        /// Directories only to resolve from, never to stub: what the consumers get from packages and the
+        /// framework. Reading an attribute's enum argument, for one, needs that enum's assembly.
+        /// </summary>
+        public List<string> SearchDirectories = new List<string>();
+
+        /// <summary>
+        /// The assemblies the stub projects will compile against besides the stubs (framework, packages).
+        /// Given these, members MinRef adds on speculation are kept only if they would compile.
+        /// </summary>
+        public List<string> CompileReferences = new List<string>();
         public string OutputDirectory;
         public List<string> Consumers = new List<string>();
 
@@ -35,6 +48,9 @@ namespace MinRef
         public HashSet<string> KeptBases = new HashSet<string>(DefaultKeptBases, StringComparer.Ordinal);
 
         public string TargetFramework = "netstandard2.1";
+
+        /// <summary>Extra package sources for the generated projects - the consumers' own project-level ones.</summary>
+        public List<string> RestoreSources = new List<string>();
 
         /// <summary>Package references every generated project gets, as id -> version.</summary>
         public List<KeyValuePair<string, string>> Packages = new List<KeyValuePair<string, string>>();
@@ -66,7 +82,10 @@ namespace MinRef
 
                     switch (a)
                     {
-                        case "--refs": o.ReferencesDirectory = Next(); break;
+                        case "--refs": o.ReferencesDirectories.Add(Next()); break;
+                        case "--search": o.SearchDirectories.Add(Next()); break;
+                        case "--compile-reference": o.CompileReferences.Add(Next()); break;
+                        case "--restore-source": o.RestoreSources.Add(Next()); break;
                         case "--out": o.OutputDirectory = Next(); break;
                         case "--target": o.Targets.Add(Next()); break;
                         case "--keep": o.KeepFile = Next(); break;
@@ -88,8 +107,8 @@ namespace MinRef
                 return null;
             }
 
-            if (string.IsNullOrEmpty(o.ReferencesDirectory)) error = "--refs is required";
-            else if (!Directory.Exists(o.ReferencesDirectory)) error = $"--refs directory not found: {o.ReferencesDirectory}";
+            if (o.ReferencesDirectories.Count == 0) error = "--refs is required";
+            else if (o.ReferencesDirectories.FirstOrDefault(d => !Directory.Exists(d)) is string absent) error = $"--refs directory not found: {absent}";
             else if (string.IsNullOrEmpty(o.OutputDirectory)) error = "--out is required";
             else if (o.Consumers.Count == 0) error = "at least one consumer assembly is required";
             else if (o.Consumers.FirstOrDefault(c => !File.Exists(c)) is string missing) error = $"assembly not found: {missing}";
@@ -107,11 +126,15 @@ namespace MinRef
             string Relative(string path) =>
                 Path.GetRelativePath(Path.GetFullPath(baseDirectory), Path.GetFullPath(path)).Replace('\\', '/');
 
-            var args = new List<string> { "--refs", Relative(ReferencesDirectory), "--out", ".", "--tfm", TargetFramework };
+            var args = new List<string> { "--out", ".", "--tfm", TargetFramework };
+            foreach (var directory in ReferencesDirectories) args.AddRange(new[] { "--refs", Relative(directory) });
+            foreach (var directory in SearchDirectories) args.AddRange(new[] { "--search", Relative(directory) });
+            foreach (var file in CompileReferences) args.AddRange(new[] { "--compile-reference", Relative(file) });
             foreach (var target in Targets) args.AddRange(new[] { "--target", target });
             if (KeepFile != null) args.AddRange(new[] { "--keep", Relative(KeepFile) });
             foreach (var kept in KeptBases.Except(DefaultKeptBases)) args.AddRange(new[] { "--keep-base", kept });
             foreach (var package in Packages) args.AddRange(new[] { "--package", package.Key + ":" + package.Value });
+            foreach (var source in RestoreSources) args.AddRange(new[] { "--restore-source", source });
             if (!ScanNameof) args.Add("--no-nameof-scan");
             args.AddRange(Consumers.Select(Relative));
             return args;

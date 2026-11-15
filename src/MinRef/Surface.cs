@@ -13,6 +13,9 @@ namespace MinRef
         public HashSet<TypeDefinition> Types = new HashSet<TypeDefinition>();
         public HashSet<IMemberDefinition> Members = new HashSet<IMemberDefinition>();
 
+        /// <summary>The members a consumer references itself, as opposed to ones the closure added.</summary>
+        public HashSet<IMemberDefinition> Referenced = new HashSet<IMemberDefinition>();
+
         /// <summary>Accessor method -> the property it belongs to, so properties are emitted as properties.</summary>
         public Dictionary<MethodDefinition, PropertyDefinition> PropertyOf = new Dictionary<MethodDefinition, PropertyDefinition>();
 
