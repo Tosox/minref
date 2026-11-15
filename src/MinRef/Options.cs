@@ -1,0 +1,140 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+
+namespace MinRef
+{
+    internal sealed class GenerateOptions
+    {
+        public string ReferencesDirectory;
+        public string OutputDirectory;
+        public List<string> Consumers = new List<string>();
+
+        /// <summary>Assemblies to generate stubs for. Empty means every assembly in the references directory.</summary>
+        public HashSet<string> Targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Extra members to keep that no scan can see, for example ones reached by a computed name.</summary>
+        public string KeepFile;
+
+        /// <summary>Base types outside the stubbed set that are kept anyway, because they change what a type may do.</summary>
+        public HashSet<string> KeptBases = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "System.Attribute",
+            "System.Exception",
+            "System.EventArgs"
+        };
+
+        public string TargetFramework = "netstandard2.1";
+
+        /// <summary>Package references every generated project gets, as id -> version.</summary>
+        public List<KeyValuePair<string, string>> Packages = new List<KeyValuePair<string, string>>();
+
+        public bool WriteProjects = true;
+
+        /// <summary>
+        /// Recover members named only through nameof by pairing typeof and string literals in the same
+        /// method body. On by default: it can over-include, never under-include, and the members it finds
+        /// are usually the ones a patching consumer cares most about.
+        /// </summary>
+        public bool ScanNameof = true;
+
+        public static GenerateOptions Parse(IReadOnlyList<string> args, out string error)
+        {
+            var o = new GenerateOptions();
+            error = null;
+
+            try
+            {
+                for (var i = 0; i < args.Count; i++)
+                {
+                    var a = args[i];
+                    string Next()
+                    {
+                        if (i + 1 >= args.Count) throw new ArgumentException($"{a} needs a value");
+                        return args[++i];
+                    }
+
+                    switch (a)
+                    {
+                        case "--refs": o.ReferencesDirectory = Next(); break;
+                        case "--out": o.OutputDirectory = Next(); break;
+                        case "--target": o.Targets.Add(Next()); break;
+                        case "--keep": o.KeepFile = Next(); break;
+                        case "--keep-base": o.KeptBases.Add(Next()); break;
+                        case "--tfm": o.TargetFramework = Next(); break;
+                        case "--package": o.Packages.Add(ParsePackage(Next())); break;
+                        case "--no-project": o.WriteProjects = false; break;
+                        case "--no-nameof-scan": o.ScanNameof = false; break;
+                        default:
+                            if (a.StartsWith("-")) throw new ArgumentException($"unknown option '{a}'");
+                            o.Consumers.Add(a);
+                            break;
+                    }
+                }
+            }
+            catch (ArgumentException ex)
+            {
+                error = ex.Message;
+                return null;
+            }
+
+            if (string.IsNullOrEmpty(o.ReferencesDirectory)) error = "--refs is required";
+            else if (!Directory.Exists(o.ReferencesDirectory)) error = $"--refs directory not found: {o.ReferencesDirectory}";
+            else if (string.IsNullOrEmpty(o.OutputDirectory)) error = "--out is required";
+            else if (o.Consumers.Count == 0) error = "at least one consumer assembly is required";
+            else if (o.Consumers.FirstOrDefault(c => !File.Exists(c)) is string missing) error = $"assembly not found: {missing}";
+            else if (o.KeepFile != null && !File.Exists(o.KeepFile)) error = $"--keep file not found: {o.KeepFile}";
+
+            return error == null ? o : null;
+        }
+
+        /// <summary>Splits on the last colon, so an id can never swallow the version.</summary>
+        private static KeyValuePair<string, string> ParsePackage(string spec)
+        {
+            var at = spec.LastIndexOf(':');
+            if (at <= 0) throw new ArgumentException($"--package expects Id:Version, got '{spec}'");
+            return new KeyValuePair<string, string>(spec.Substring(0, at), spec.Substring(at + 1));
+        }
+    }
+
+    internal sealed class VerifyOptions
+    {
+        public string Expected;
+        public string Actual;
+
+        /// <summary>Assemblies to compare references into. Empty means all of them.</summary>
+        public HashSet<string> Targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public static VerifyOptions Parse(IReadOnlyList<string> args, out string error)
+        {
+            var o = new VerifyOptions();
+            var positional = new List<string>();
+            error = null;
+
+            for (var i = 0; i < args.Count; i++)
+            {
+                if (args[i] == "--target")
+                {
+                    if (i + 1 >= args.Count) { error = "--target needs a value"; return null; }
+                    o.Targets.Add(args[++i]);
+                }
+                else if (args[i].StartsWith("-"))
+                {
+                    error = $"unknown option '{args[i]}'";
+                    return null;
+                }
+                else positional.Add(args[i]);
+            }
+
+            if (positional.Count != 2) { error = "verify takes exactly two assemblies"; return null; }
+            o.Expected = positional[0];
+            o.Actual = positional[1];
+
+            if (!File.Exists(o.Expected)) error = $"assembly not found: {o.Expected}";
+            else if (!File.Exists(o.Actual)) error = $"assembly not found: {o.Actual}";
+
+            return error == null ? o : null;
+        }
+    }
+}
