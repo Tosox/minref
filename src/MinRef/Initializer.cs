@@ -115,26 +115,29 @@ namespace MinRef
         private static int WireUp(string root, string stubs, List<Consumer> consumers)
         {
             var props = Path.Combine(stubs, Program.PropsFile);
+            var projects = consumers.Select(c => c.Project).Distinct().ToList();
 
-            foreach (var project in consumers.Select(c => c.Project).Distinct())
-            {
-                var into = ImportInto(root, project, consumers.Where(c => c.Project == project).SelectMany(c => c.References));
+            var targets = MSBuild.InParallel(projects, project =>
+                ImportInto(root, project, consumers.Where(c => c.Project == project).SelectMany(c => c.References)));
+            foreach (var into in targets)
                 if (RepositoryFiles.AddImport(into, props))
                     Console.WriteLine($"imported {Program.PropsFile} into {Path.GetRelativePath(root, into)}");
-            }
 
             // A probe built from a property defined after the import (in Directory.Build.targets, say)
             // would read as missing here too, and this machine would quietly build against the stubs.
-            foreach (var project in consumers.Select(c => c.Project).Distinct())
-                if (MSBuild.GetProperty(project, "MinRefUseReal") != "true")
-                    return Fail($"{project} does not see its real assemblies through {Program.PropsFile}. " +
+            var real = MSBuild.InParallel(projects, project => MSBuild.GetProperty(project, "MinRefUseReal"));
+            for (var i = 0; i < projects.Count; i++)
+                if (real[i] != "true")
+                    return Fail($"{projects[i]} does not see its real assemblies through {Program.PropsFile}. " +
                                 "Is a HintPath property defined after the import (Directory.Build.targets)?");
 
             // And the other way round: in stub mode no reference may still name a real file. One the props
             // never reached compiled the forced stub build against the real DLL, and it verified.
-            foreach (var consumer in consumers)
+            var strays = MSBuild.InParallel(consumers, RealReferencesInStubMode);
+            for (var i = 0; i < consumers.Count; i++)
             {
-                var stray = RealReferencesInStubMode(consumer);
+                var consumer = consumers[i];
+                var stray = strays[i];
                 if (stray != null)
                     return Fail($"{consumer.Project} still references {stray} when building against the stubs: " +
                                 $"{Program.PropsFile} is imported before that reference is defined, in a file imported after " +
@@ -377,16 +380,18 @@ namespace MinRef
         /// </summary>
         private static void BuildDebug(List<Consumer> consumers, string scratch, bool restore)
         {
+            var properties = MSBuild.InParallel(consumers, c =>
+                MSBuild.GetProperties(c.Project, new[] { "TargetPath", "DebugType" }, "Debug", c.MultiTargeted ? c.Framework : null));
+
             for (var i = 0; i < consumers.Count; i++)
             {
                 var consumer = consumers[i];
-                var framework = consumer.MultiTargeted ? consumer.Framework : null;
 
                 // In place, where the project expects it: a redirected output broke builds that spell their
                 // own path out (XUnity's ILRepack works in bin\$(Configuration)\$(TargetFramework)). Into a
                 // scratch directory only when Debug would overwrite the Release output MinRef reads (HugsLib
                 // builds both into the mod folder).
-                var inPlace = MSBuild.GetProperty(consumer.Project, "TargetPath", "Debug", framework);
+                var inPlace = properties[i]["TargetPath"];
                 var shared = inPlace.Length == 0 || string.Equals(inPlace, consumer.TargetPath, StringComparison.OrdinalIgnoreCase);
                 var output = Path.Combine(scratch, i.ToString());
 
@@ -396,7 +401,7 @@ namespace MinRef
                 // A portable PDB holds the using directives (CollectImports), so one replaces a Windows PDB.
                 // Never added where there is none: with no debug information at all the compiler emits other
                 // Debug IL, and the build read would not be the project's (HugsLib's switch expressions).
-                var debugType = MSBuild.GetProperty(consumer.Project, "DebugType", "Debug");
+                var debugType = properties[i]["DebugType"];
                 if (debugType.Equals("full", StringComparison.OrdinalIgnoreCase) || debugType.Equals("pdbonly", StringComparison.OrdinalIgnoreCase))
                     args.Add("-p:DebugType=portable");
                 if (consumer.MultiTargeted) args.AddRange(new[] { "-f", consumer.Framework });
@@ -426,7 +431,7 @@ namespace MinRef
         /// <summary>Generates the stubs, then the props and the saved options that depend on what was generated.</summary>
         private static int Generate(List<Consumer> consumers, string stubs, List<string> options)
         {
-            foreach (var consumer in consumers) ConsumerProjects.ResolveSearchDirectories(consumer);
+            MSBuild.InParallel(consumers, c => { ConsumerProjects.ResolveSearchDirectories(c); return c; });
 
             var references = consumers.SelectMany(c => c.References).ToList();
             var referenceDirectories = references.Select(r => Path.GetDirectoryName(r.File)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();

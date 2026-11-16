@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace MinRef
 {
@@ -28,16 +31,46 @@ namespace MinRef
             return false;
         }
 
-        public static string GetProperty(string project, string name, string configuration = "Release", string framework = null)
+        public static string GetProperty(string project, string name, string configuration = "Release", string framework = null) =>
+            GetProperties(project, new[] { name }, configuration, framework)[name];
+
+        /// <summary>Several properties from one evaluation: each costs half a second, most of it start-up.</summary>
+        public static Dictionary<string, string> GetProperties(string project, IEnumerable<string> names, string configuration = "Release",
+                                                               string framework = null)
         {
-            // Two properties, because MSBuild prints a lone one as bare text rather than JSON.
-            var args = new List<string> { "msbuild", project, "-p:Configuration=" + configuration, "-getProperty:" + name, "-getProperty:MSBuildProjectName" };
+            // MSBuildProjectName too, because MSBuild prints a lone property as bare text rather than JSON.
+            var wanted = names.ToList();
+            var args = new List<string> { "msbuild", project, "-p:Configuration=" + configuration, "-getProperty:MSBuildProjectName" };
+            args.AddRange(wanted.Select(n => "-getProperty:" + n));
             if (framework != null) args.Add("-p:TargetFramework=" + framework);
 
             var result = Dotnet(args);
             if (result.Code != 0) throw new InvalidOperationException($"could not evaluate {project}:\n{result.Output}");
 
-            return Property(JsonDocument.Parse(result.Stdout).RootElement, name);
+            var json = JsonDocument.Parse(result.Stdout).RootElement;
+            return wanted.ToDictionary(n => n, n => Property(json, n));
+        }
+
+        /// <summary>
+        /// Evaluations side by side, results in order. They only read, and run in their own processes: one
+        /// after another they were 77% of a regenerate (35 of 42 MSBuild calls in the Revit samples). Builds
+        /// stay one at a time - they share outputs and project references.
+        /// </summary>
+        public static List<TResult> InParallel<T, TResult>(IEnumerable<T> items, Func<T, TResult> evaluate)
+        {
+            var list = items.ToList();
+            var results = new TResult[list.Count];
+            try
+            {
+                Parallel.For(0, list.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) },
+                             i => results[i] = evaluate(list[i]));
+            }
+            catch (AggregateException e)
+            {
+                // The first failure as itself: "One or more errors occurred" said nothing.
+                ExceptionDispatchInfo.Capture(e.InnerExceptions[0]).Throw();
+            }
+            return results.ToList();
         }
 
         /// <returns>
@@ -170,7 +203,7 @@ namespace MinRef
             return Solutions[full] = found;
         }
 
-        private static readonly Dictionary<string, string> Solutions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, string> Solutions = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         // ----- the JSON -----
 

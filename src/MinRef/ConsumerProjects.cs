@@ -56,7 +56,7 @@ namespace MinRef
                                               ICollection<string> excluded)
         {
             var root = RepositoryFiles.RepositoryRoot(stubs);
-            var consumers = projects.SelectMany(p => Evaluate(root, stubs, p, targets)).ToList();
+            var consumers = MSBuild.InParallel(projects, p => Evaluate(root, stubs, p, targets).ToList()).SelectMany(c => c).ToList();
 
             foreach (var consumer in consumers)
             {
@@ -348,8 +348,8 @@ namespace MinRef
             return document;
         }
 
-        private static readonly Dictionary<string, XDocument> Preprocessed =
-            new Dictionary<string, XDocument>(StringComparer.OrdinalIgnoreCase);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, XDocument> Preprocessed =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, XDocument>(StringComparer.OrdinalIgnoreCase);
 
         private static string HintPath(XDocument document, string identity) =>
             document.Descendants()
