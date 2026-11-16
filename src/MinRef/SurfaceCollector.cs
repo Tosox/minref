@@ -32,11 +32,16 @@ namespace MinRef
         /// </summary>
         private readonly HashSet<TypeDefinition> _inherited = new HashSet<TypeDefinition>();
 
+        /// <summary>Per consumer: the namespaces its using directives import, and the assemblies it references.</summary>
+        private readonly List<(HashSet<string> Namespaces, HashSet<string> Referenced)> _imports =
+            new List<(HashSet<string> Namespaces, HashSet<string> Referenced)>();
+
         public SurfaceCollector(GenerateOptions options, HashSet<string> targets,
                                 IReadOnlyDictionary<string, List<AssemblyDefinition>> assemblies)
         {
             _options = options;
             _targets = targets;
+            _surface.Targets = targets;
             _assemblies = assemblies;
         }
 
@@ -44,12 +49,13 @@ namespace MinRef
         {
             foreach (var path in _options.Consumers)
             {
-                using (var module = ModuleDefinition.ReadModule(path, readParams))
+                using (var module = ReadConsumer(path, readParams))
                 {
                     CollectInheritance(module);
                     CollectReferences(module);
                     CollectConstrainedArguments(module);
                     CollectXamlUses(module);
+                    CollectImports(module);
                     CollectNamedAttributeArguments(module);
 
                     if (_options.ScanNameof) CollectNameofTargets(module);
@@ -58,6 +64,10 @@ namespace MinRef
 
             if (_options.KeepFile != null) ApplyKeepFile();
             CollectConstantHolders();
+            Close();
+
+            // Last among the seeds: an imported namespace is only empty once nothing else is kept in it.
+            KeepImportedNamespaces();
             Close();
 
             // The assemblies' own attributes ([InternalsVisibleTo], [TargetFramework]...) go into the
@@ -70,6 +80,27 @@ namespace MinRef
             Close();
 
             return _surface;
+        }
+
+        /// <summary>
+        /// With its portable PDB when there is one: using directives are recorded only there (see
+        /// CollectImports). Symbols are a bonus - a missing, mismatched or Windows-format PDB reads without.
+        /// </summary>
+        private static ModuleDefinition ReadConsumer(string path, ReaderParameters parameters)
+        {
+            try
+            {
+                return ModuleDefinition.ReadModule(path, new ReaderParameters
+                {
+                    AssemblyResolver = parameters.AssemblyResolver,
+                    ReadSymbols = true,
+                    SymbolReaderProvider = new DefaultSymbolReaderProvider(throwIfNoSymbol: false),
+                });
+            }
+            catch (Exception e) when (!(e is AssemblyResolutionException))
+            {
+                return ModuleDefinition.ReadModule(path, parameters);
+            }
         }
 
         // ----- seeds: what the consumers use -----
@@ -162,6 +193,65 @@ namespace MinRef
                 }
             }
         }
+
+        /// <summary>
+        /// `using HarmonyLib.Tools;` must name a namespace that exists, used or not, and an unused one leaves
+        /// nothing in the IL - NeoModLoader failed against its stubs with CS0234. The portable PDB records
+        /// every using directive as an import scope: namespaces are noted for KeepImportedNamespaces, types
+        /// (`using static`, `using X = ...`) are kept outright.
+        /// </summary>
+        private void CollectImports(ModuleDefinition module)
+        {
+            if (!module.HasSymbols) return;
+
+            var namespaces = new HashSet<string>(StringComparer.Ordinal);
+            var seen = new HashSet<ImportDebugInformation>();
+
+            foreach (var method in module.GetTypes().SelectMany(t => t.Methods).Where(m => m.HasBody))
+            {
+                for (var import = method.DebugInformation.Scope?.Import; import != null && seen.Add(import); import = import.Parent)
+                {
+                    foreach (var target in import.Targets)
+                    {
+                        if (target.Type != null && Resolve(target.Type) is TypeDefinition type) AddType(type);
+                        else if (!string.IsNullOrEmpty(target.Namespace)) namespaces.Add(target.Namespace);
+                    }
+                }
+            }
+
+            _imports.Add((namespaces, new HashSet<string>(module.AssemblyReferences.Select(VersionKey), StringComparer.OrdinalIgnoreCase)));
+        }
+
+        /// <summary>
+        /// An imported target namespace nothing else is kept in keeps its smallest visible type, so that it
+        /// exists. In the versions the consumer was compiled against, when it references any of them.
+        /// </summary>
+        private void KeepImportedNamespaces()
+        {
+            foreach (var (namespaces, referenced) in _imports)
+            {
+                foreach (var name in namespaces)
+                {
+                    var holders = TargetAssemblies().Where(a => a.MainModule.Types.Any(t => IsVisible(t) && InNamespace(t, name))).ToList();
+                    if (holders.Count == 0) continue;   // the framework's, or the consumer's own
+
+                    var compiled = holders.Where(a => referenced.Contains(VersionKey(a.Name))).ToList();
+                    if (compiled.Count == 0) compiled = holders;
+
+                    if (_surface.Types.Any(t => !t.IsNested && InNamespace(t, name) && compiled.Contains(t.Module.Assembly))) continue;
+
+                    AddType(compiled.SelectMany(a => a.MainModule.Types)
+                        .Where(t => IsVisible(t) && InNamespace(t, name))
+                        .OrderBy(t => t.Methods.Count + t.Fields.Count + t.Properties.Count + t.Events.Count + t.NestedTypes.Count)
+                        .First());
+                }
+            }
+        }
+
+        private static bool InNamespace(TypeDefinition type, string name) =>
+            type.Namespace == name || type.Namespace.StartsWith(name + ".", StringComparison.Ordinal);
+
+        private static string VersionKey(AssemblyNameReference name) => $"{name.Name} {name.Version}";
 
         private void CheckConstraints(MethodReference method)
         {
@@ -387,6 +477,13 @@ namespace MinRef
             if (type.IsValueType)
                 foreach (var field in type.Fields.Where(f => !f.IsStatic))
                     AddMember(field);
+
+            // So do its overrides - ToString, Equals, GetHashCode. `"id: " + fileId` calls an overridden
+            // ToString on a copy of the struct and boxes it otherwise, yet references only Object.ToString:
+            // without the override the stub build compiled, to different IL (NeoModLoader's Steamworks).
+            if (type.IsValueType && !type.IsEnum)
+                foreach (var method in type.Methods.Where(m => m.IsVirtual && m.IsReuseSlot))
+                    AddMember(method);
 
             if (_inherited.Contains(type))
                 foreach (var method in type.Methods.Where(IsVisible))

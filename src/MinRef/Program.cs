@@ -165,8 +165,15 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
             // One trimmed assembly, and its listing, per assembly that contributes anything.
             Directory.CreateDirectory(options.OutputDirectory);
 
+            // The assemblies kept types live in - and the facades whose forwarders lead to them.
+            var facades = targets.Where(resolver.Assemblies.ContainsKey).SelectMany(t => resolver.Assemblies[t])
+                .Where(a => a.MainModule.ExportedTypes.Any(e => AssemblyTrimmer.ForwardsToKept(e, surface)));
+            var stubbed = surface.Types.Select(t => t.Module.Assembly).Concat(facades).Distinct()
+                .OrderBy(a => a.Name.Name, StringComparer.Ordinal).ThenBy(a => a.Name.Version)
+                .ToList();
+
             var written = new List<string>();
-            foreach (var assembly in surface.Types.Select(t => t.Module.Assembly).Distinct().OrderBy(a => a.Name.Name, StringComparer.Ordinal).ThenBy(a => a.Name.Version))
+            foreach (var assembly in stubbed)
             {
                 var file = StubName(assembly.Name, resolver.Assemblies[assembly.Name.Name].Count > 1);
                 WriteStub(assembly, surface, options.OutputDirectory, file);

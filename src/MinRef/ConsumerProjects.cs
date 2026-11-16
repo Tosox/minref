@@ -24,6 +24,13 @@ namespace MinRef
 
         /// <summary>Where its built references were found - packages and framework - to resolve from, never to trim.</summary>
         public List<string> SearchDirectories = new List<string>();
+
+        /// <summary>
+        /// Files the build ships - embedded resources, items copied to the output. A reference among them is
+        /// still stubbed for compiling, but stays committed: NeoModLoader embeds 0Harmony.dll, and a clone
+        /// without it no longer built.
+        /// </summary>
+        public HashSet<string> Shipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -94,7 +101,8 @@ namespace MinRef
             {
                 "msbuild", project, "-p:Configuration=Release",
                 "-getProperty:TargetPath", "-getProperty:TargetFramework", "-getProperty:TargetFrameworks",
-                "-getProperty:TargetFrameworkVersion", "-getItem:Reference"
+                "-getProperty:TargetFrameworkVersion", "-getItem:Reference",
+                "-getItem:EmbeddedResource", "-getItem:Content", "-getItem:None"
             };
             if (framework != null) args.Add("-p:TargetFramework=" + framework);
 
@@ -126,6 +134,11 @@ namespace MinRef
                 MultiTargeted = multi,
                 TargetPath = MSBuild.Property(json, "TargetPath"),
             };
+
+            var copied = MSBuild.Items(json, "Content").Concat(MSBuild.Items(json, "None"))
+                .Where(i => MSBuild.Metadata(i, "CopyToOutputDirectory") is var copy && (copy == "Always" || copy == "PreserveNewest"));
+            foreach (var full in MSBuild.Items(json, "EmbeddedResource").Concat(copied).Select(i => MSBuild.Metadata(i, "FullPath")))
+                if (full.Length > 0) consumer.Shipped.Add(Path.GetFullPath(full));
 
             foreach (var item in MSBuild.Items(json, "Reference"))
             {

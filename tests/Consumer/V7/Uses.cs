@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using FeatureLib;
+using FeatureLib.Unimported;   // unused on purpose: the namespace must still exist in the stub
 
 namespace Consumer
 {
@@ -56,6 +57,7 @@ namespace Consumer
             Methods.Value<Point>();
             Methods.Create<Derived>();
             Methods.Create<OnlyConstructed>();
+            var label = "id: " + new Labelled();   // the struct's ToString override, never referenced
             Methods.Size<Point>();
             Methods.Naked<object, string>(null, null);
             Methods.Bounded(new Derived());

@@ -86,13 +86,16 @@ namespace MinRef
                 var wired = WireUp(root, stubs, consumers);
                 if (wired != 0) return wired;
 
-                var untracked = RepositoryFiles.IgnoredPaths(root, consumers.SelectMany(c => c.References).Select(r => r.File).Distinct()).ToList();
+                // Every real assembly stops being committed - except those the build also ships.
+                var shipped = new HashSet<string>(consumers.SelectMany(c => c.Shipped), StringComparer.OrdinalIgnoreCase);
+                var files = consumers.SelectMany(c => c.References).Select(r => r.File).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                var untracked = RepositoryFiles.IgnoredPaths(root, files.Where(f => !shipped.Contains(f))).ToList();
                 RepositoryFiles.AddToGitignore(Path.Combine(root, ".gitignore"), untracked);
 
                 // Prove it.
                 if (!ProveStubBuild(consumers, OptionValue(options, "--keep"))) return 1;
 
-                PrintNextSteps(untracked);
+                PrintNextSteps(untracked, files.Where(shipped.Contains).Select(f => RepositoryFiles.Relative(root, f)).ToList());
                 return 0;
             }
             finally
@@ -182,7 +185,8 @@ namespace MinRef
 
             Console.Error.WriteLine();
             Console.Error.WriteLine("error: the stubs lack names your compiled code never shows - an enum used only as a number,");
-            Console.Error.WriteLine("       (int)Flags.Middle, compiles to the number alone. These --keep lines add them:");
+            Console.Error.WriteLine("       (int)Flags.Middle, or a namespace only a using directive names (read from the PDB when");
+            Console.Error.WriteLine("       there is a portable one). These --keep lines add them:");
             Console.Error.WriteLine();
             foreach (var line in lines) Console.Error.WriteLine("         " + line);
             Console.Error.WriteLine();
@@ -191,7 +195,7 @@ namespace MinRef
                 : "       Put them in a file, minref.keep say, and rerun: dotnet minref init --keep minref.keep");
         }
 
-        private static void PrintNextSteps(List<string> untracked)
+        private static void PrintNextSteps(List<string> untracked, List<string> shipped)
         {
             Console.WriteLine("Done - the stub build matches the real one. Commit Stubs/ and the project changes.");
 
@@ -202,6 +206,12 @@ namespace MinRef
                 Console.WriteLine("  git rm -r --cached " + string.Join(" ", untracked.Select(p => $"\"{p.TrimStart('/')}\"")));
                 Console.WriteLine();
                 Console.WriteLine("They stay in git history until you rewrite it (git filter-repo --invert-paths --path <each>).");
+            }
+
+            if (shipped.Count > 0)
+            {
+                Console.WriteLine("These stay committed - the build also ships them (embedded, or copied to the output):");
+                foreach (var file in shipped) Console.WriteLine("  " + file);
             }
 
             Console.WriteLine("Local Release builds now refresh the stubs; commit them whenever they change.");
@@ -270,6 +280,13 @@ namespace MinRef
                 var output = Path.Combine(scratch, i.ToString());
 
                 var args = new List<string> { "build", consumer.Project, "-c", "Debug", "-nologo", "-v", "q", "-o", output };
+
+                // A portable PDB holds the using directives (CollectImports), so one replaces a Windows PDB.
+                // Never added where there is none: with no debug information at all the compiler emits other
+                // Debug IL, and the build read would not be the project's (HugsLib's switch expressions).
+                var debugType = MSBuild.GetProperty(consumer.Project, "DebugType", "Debug");
+                if (debugType.Equals("full", StringComparison.OrdinalIgnoreCase) || debugType.Equals("pdbonly", StringComparison.OrdinalIgnoreCase))
+                    args.Add("-p:DebugType=portable");
                 if (consumer.MultiTargeted) args.AddRange(new[] { "-f", consumer.Framework });
                 if (!restore) args.Add("--no-restore");
 

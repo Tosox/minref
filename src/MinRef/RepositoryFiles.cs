@@ -75,24 +75,34 @@ namespace MinRef
         // ----- .gitignore -----
 
         /// <summary>
-        /// What to stop committing: each directory of real assemblies inside the repository - or just the
-        /// files, where the directory also holds a project or source (a DLL next to the .csproj, say).
+        /// What to stop committing: a directory of real assemblies inside the repository as a whole - but
+        /// only when it holds nothing else (a DLL's .xml or .pdb aside), else just the files. A whole
+        /// directory once took along a reference that is not stubbed (System.Net.Http in NeoModLoader) and
+        /// files only embedded; a project or sources beside the DLLs are the obvious case.
         /// </summary>
         public static IEnumerable<string> IgnoredPaths(string root, IEnumerable<string> files)
         {
-            foreach (var group in files.Where(f => IsInside(f, root)).GroupBy(Path.GetDirectoryName, StringComparer.OrdinalIgnoreCase))
+            var untracked = new HashSet<string>(files.Where(f => IsInside(f, root)).Select(Path.GetFullPath), StringComparer.OrdinalIgnoreCase);
+
+            foreach (var group in untracked.GroupBy(Path.GetDirectoryName, StringComparer.OrdinalIgnoreCase))
             {
                 var directory = group.Key;
 
                 var isRoot = string.Equals(Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar),
                                            root.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
-                var mixed = isRoot || Directory.EnumerateFiles(directory, "*.cs*", SearchOption.AllDirectories).Any();
+                var mixed = isRoot || Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+                    .Any(f => !untracked.Contains(f) && !IsCompanion(f, untracked));
 
-                var paths = mixed ? group.Distinct(StringComparer.OrdinalIgnoreCase) : new[] { directory };
+                var paths = mixed ? group.OrderBy(f => f, StringComparer.OrdinalIgnoreCase).AsEnumerable() : new[] { directory };
                 foreach (var path in paths)
                     yield return "/" + Relative(root, path) + (mixed ? "" : "/");
             }
         }
+
+        /// <summary>Foo.xml, Foo.pdb beside an untracked Foo.dll: documentation and symbols of the same assembly.</summary>
+        private static bool IsCompanion(string file, HashSet<string> untracked) =>
+            new[] { ".xml", ".pdb", ".mdb" }.Contains(Path.GetExtension(file).ToLowerInvariant()) &&
+            (untracked.Contains(Path.ChangeExtension(file, ".dll")) || untracked.Contains(Path.ChangeExtension(file, ".exe")));
 
         public static void AddToGitignore(string path, IReadOnlyCollection<string> lines)
         {

@@ -27,10 +27,10 @@ namespace MinRef
             return false;
         }
 
-        public static string GetProperty(string project, string name)
+        public static string GetProperty(string project, string name, string configuration = "Release")
         {
             // Two properties, because MSBuild prints a lone one as bare text rather than JSON.
-            var result = Dotnet(new[] { "msbuild", project, "-p:Configuration=Release", "-getProperty:" + name, "-getProperty:MSBuildProjectName" });
+            var result = Dotnet(new[] { "msbuild", project, "-p:Configuration=" + configuration, "-getProperty:" + name, "-getProperty:MSBuildProjectName" });
             if (result.Code != 0) throw new InvalidOperationException($"could not evaluate {project}:\n{result.Output}");
 
             return Property(JsonDocument.Parse(result.Stdout).RootElement, name);

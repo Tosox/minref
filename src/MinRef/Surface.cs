@@ -14,6 +14,9 @@ namespace MinRef
 
         public readonly HashSet<IMemberDefinition> Members = new HashSet<IMemberDefinition>();
 
+        /// <summary>The names of the assemblies being trimmed: anything outside them is never touched.</summary>
+        public HashSet<string> Targets = new HashSet<string>();
+
         public bool Contains(IMemberDefinition member) =>
             member is TypeDefinition type ? Types.Contains(type) : Members.Contains(member);
     }

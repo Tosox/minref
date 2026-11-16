@@ -40,7 +40,8 @@ C#, Visual Basic and F# projects are all read, and a project that only builds in
    build uses,
 3. adds one line to each of those projects, `<Import Project="Stubs\MinRef.props" />` - your
    `<Reference>` items stay exactly as they are,
-4. gitignores the reference folders that are inside the repository,
+4. gitignores the reference files inside the repository - a whole folder only when it holds nothing
+   else - except those the build also ships (embedded, or copied to the output), which stay committed,
 5. rebuilds against the stubs alone, in both configurations, and `verify`s each result against the
    real build, so a success message means a machine without the real assemblies compiles exactly
    what you do.
@@ -168,8 +169,15 @@ An override comes with the declaration it overrides, and the overrides your rece
 come along too - C# takes default arguments from the most derived one. A type passed for a `new()`
 parameter, `Create<Widget>()` or a `Factory<Widget>` field, keeps the constructor that satisfies the
 constraint, which the compiled code never names. Structs keep their instance
-fields, events both accessors, delegates their signature, and C# 14 extension members the
+fields and their overrides (`"id: " + value` calls an overridden `ToString` and boxes otherwise),
+events both accessors, delegates their signature, and C# 14 extension members the
 declarations the compiler binds them through.
+
+A `using` directive must name a namespace that exists even when nothing from it is used, and leaves
+nothing in the IL; the portable PDB records it, so an imported namespace keeps its smallest type (with
+no portable PDB, the failed stub build's `--keep` suggestion names that type instead). A
+facade - Unity's `UnityEngine.dll`, which forwards every type to its modules - gets a stub of the
+forwarders that lead to kept types: older libraries still name `[UnityEngine]Component`.
 
 The Debug build is read as well as the Release one. `Debug.Assert(x.IsValid)` and `Debug.Print`
 are `[Conditional("DEBUG")]`: a Release build drops the call, arguments and all, yet the compiler

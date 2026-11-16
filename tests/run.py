@@ -16,7 +16,9 @@ Plus "two-versions": one repository whose two consumers build against two versio
 fail naming the --keep line, and pass once it is given. And "fsharp": tests/FSharpConsumer, an F#
 project using the library. And "vendor-named": the library built as Microsoft.FeatureLib - a vendor's
 assembly no framework provides, like Office interop or WebView2 - must be stubbed all the same. And
-"xaml": a WPF app using a control library only from XAML, which leaves its uses in BAML, not IL.
+"xaml": a WPF app using a control library only from XAML, which leaves its uses in BAML, not IL. And
+"facade": a library naming a type through a facade's forwarder (Unity's UnityEngine.dll), plus a
+referenced DLL the consumer also embeds, which must stay committed.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -252,6 +254,90 @@ def xaml(work):
 
     return ci_verify(repo, ci, [(os.path.join("App", "Consumer.csproj"), "net8.0-windows")])
 
+FACADE_LIB = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <AssemblyName>{name}</AssemblyName>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+  </PropertyGroup>
+  <ItemGroup>
+{references}
+  </ItemGroup>
+</Project>
+"""
+
+FACADE_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <AssemblyName>Consumer</AssemblyName>
+    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Engine" HintPath="lib\\Engine.dll" Private="false" />
+    <Reference Include="Engine.Core" HintPath="lib\\Engine.Core.dll" Private="false" />
+    <Reference Include="Tween" HintPath="lib\\Tween.dll" Private="false" />
+    <!-- Shipped as well as referenced: it must stay committed. -->
+    <EmbeddedResource Include="lib\\Tween.dll" />
+  </ItemGroup>
+</Project>
+"""
+
+
+def facade(work):
+    """Unity's history in miniature. Tween was built when Engine still defined Component; Engine is now a
+    facade forwarding it to Engine.Core. Kill(this [Engine]Component) compiles only through the facade."""
+    base = os.path.join(work, "facade")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci, lib = os.path.join(base, "repo"), os.path.join(base, "ci"), os.path.join(base, "repo", "lib")
+
+    def library(name, source, references=""):
+        directory = os.path.join(base, name)
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, name + ".csproj"), "w", encoding="utf-8") as f:
+            f.write(FACADE_LIB.format(name=name.split("-")[0], references=references))
+        with open(os.path.join(directory, "Source.cs"), "w", encoding="utf-8") as f:
+            f.write(source)
+        out = os.path.join(base, name, "out")
+        run(["dotnet", "build", os.path.join(directory, name + ".csproj"), "-c", "Release", "-nologo", "-v", "q", "-o", out])
+        return os.path.join(out, name.split("-")[0] + ".dll")
+
+    component = "namespace Engine { public class Component { public int Id; } }\n"
+    old_engine = library("Engine-old", component)
+    core = library("Engine.Core", component)
+    tween = library("Tween", "namespace Tween { public static class Extensions { public static void Kill(this Engine.Component c) { } } }\n",
+                    f'    <Reference Include="Engine" HintPath="{old_engine}" />')
+    facade_dll = library("Engine-facade", "[assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(Engine.Component))]\n",
+                         f'    <Reference Include="Engine.Core" HintPath="{core}" />')
+
+    os.makedirs(lib)
+    for dll in (facade_dll, core, tween):
+        shutil.copy(dll, lib)
+    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
+        f.write(FACADE_CONSUMER)
+    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
+        f.write("using Tween;\npublic static class Uses { public static void Run() => new Engine.Component().Kill(); }\n")
+
+    code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
+    if code != 0:
+        raise Failure("init failed", out)
+    if not os.path.exists(os.path.join(repo, "Stubs", "Engine.dll")):
+        raise Failure("the facade got no stub", out)
+    with open(os.path.join(repo, ".gitignore"), encoding="utf-8") as f:
+        ignored = f.read()
+    if "Tween" in ignored or "/lib/\n" in ignored or "Tween.dll" in out.split("These stay committed")[0].split("git rm")[-1]:
+        raise Failure("a shipped file was untracked", ignored + out)
+
+    # CI: what is committed - Tween.dll stays, the rest goes.
+    shutil.copytree(repo, ci, ignore=shutil.ignore_patterns("bin", "obj"))
+    for dll in ("Engine.dll", "Engine.Core.dll"):
+        os.remove(os.path.join(ci, "lib", dll))
+    run(["dotnet", "build", os.path.join(ci, "Consumer.csproj"), "-c", "Release", "-nologo", "-v", "q", "-p:MinRefAutoRegenerate=false"])
+    built = lambda r: os.path.join(r, "bin", "Release", "netstandard2.0", "Consumer.dll")
+    code, out = run(["dotnet", MINREF, "verify", built(repo), built(ci)], check=False)
+    if code != 0:
+        raise Failure("CI build differs", out)
+    return out.strip().splitlines()[-1]
+
 
 # ----- steps -----
 
@@ -310,7 +396,8 @@ def main():
                                                                 ("keep-suggestion", lambda: keep_suggestion(work)),
                                                                 ("fsharp", lambda: fsharp(work)),
                                                                 ("vendor-named", lambda: vendor_named(work)),
-                                                                ("xaml", lambda: xaml(work))]
+                                                                ("xaml", lambda: xaml(work)),
+                                                                ("facade", lambda: facade(work))]
 
     failed = []
     for name, job in jobs:

@@ -33,6 +33,7 @@ namespace MinRef
             }
 
             RemoveDanglingAttributes(module, surface);
+            TrimForwarders(module, surface);
             MarkAsReferenceAssembly(assembly);
 
             // Nothing the consumer compiles against: resources may be the original's assets, and there is
@@ -77,6 +78,14 @@ namespace MinRef
 
                 foreach (var line in members.OrderBy(l => l, System.StringComparer.Ordinal))
                     sb.AppendLine(line);
+            }
+
+            if (assembly.MainModule.HasExportedTypes)
+            {
+                sb.AppendLine();
+                sb.AppendLine("forwarded");
+                foreach (var exported in assembly.MainModule.ExportedTypes.OrderBy(e => e.FullName, System.StringComparer.Ordinal))
+                    sb.AppendLine($"  {exported.FullName} -> {exported.Scope?.Name}");
             }
 
             return sb.ToString();
@@ -223,6 +232,38 @@ namespace MinRef
             il.Emit(OpCodes.Throw);
 
             method.Body = body;
+        }
+
+        // ----- forwarders -----
+
+        /// <summary>
+        /// A type forwarder stays when it leads to a kept type. A facade is how older code still names a
+        /// type - Unity's UnityEngine.dll forwards everything to its modules, and DOTween, built against the
+        /// old monolith, declares DOKill(this [UnityEngine]Component): it compiles only through UnityEngine.
+        /// A forwarder to a trimmed type can serve nothing.
+        /// </summary>
+        public static bool ForwardsToKept(ExportedType exported, Surface surface) =>
+            Destination(exported) is TypeDefinition type && surface.Types.Contains(type);
+
+        /// <summary>
+        /// Only forwarders to trimmed target types go. One leading outside the targets - a polyfill
+        /// forwarding into the BCL - leads to something never trimmed, and one that cannot be resolved is
+        /// left as it was.
+        /// </summary>
+        private static void TrimForwarders(ModuleDefinition module, Surface surface)
+        {
+            foreach (var exported in module.ExportedTypes.ToList())
+            {
+                var type = Destination(exported);
+                if (type != null && surface.Targets.Contains(type.Module.Assembly.Name.Name) && !surface.Types.Contains(type))
+                    module.ExportedTypes.Remove(exported);
+            }
+        }
+
+        private static TypeDefinition Destination(ExportedType exported)
+        {
+            try { return exported.Resolve(); }
+            catch (AssemblyResolutionException) { return null; }
         }
 
         // ----- attributes -----
