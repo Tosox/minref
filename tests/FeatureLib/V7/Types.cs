@@ -234,4 +234,23 @@ namespace FeatureLib
     {
         public TValue Find(TKey key) => default(TValue);
     }
+
+    // Used by the consumer only as type arguments for new() parameters: Methods.Create<OnlyConstructed>()
+    // and a Maker<OnlyInSignature> field. The constructor that satisfies the constraint leaves no
+    // reference - the compiler checks it all the same.
+    public class Maker<T> where T : new()
+    {
+        public T Make() => new T();
+    }
+
+    public class OnlyConstructed
+    {
+        public OnlyConstructed() { }
+        public OnlyConstructed(int unused) { }
+    }
+
+    public class OnlyInSignature
+    {
+        public OnlyInSignature() { }
+    }
 }

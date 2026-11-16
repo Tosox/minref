@@ -163,7 +163,9 @@ generic constraints, declaring types, the attribute types they carry. Values you
 are kept even though nothing references them: enum members, every `const` of a kept type, and
 public static classes holding constants (a type used only for a constant leaves no trace at all).
 An override comes with the declaration it overrides, and the overrides your receiver types can see
-come along too - C# takes default arguments from the most derived one. Structs keep their instance
+come along too - C# takes default arguments from the most derived one. A type passed for a `new()`
+parameter, `Create<Widget>()` or a `Factory<Widget>` field, keeps the constructor that satisfies the
+constraint, which the compiled code never names. Structs keep their instance
 fields, events both accessors, delegates their signature, and C# 14 extension members the
 declarations the compiler binds them through.
 

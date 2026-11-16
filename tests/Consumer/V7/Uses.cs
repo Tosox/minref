@@ -9,6 +9,9 @@ namespace Consumer
     // its stubs, this must compile to identical IL - verify compares method bodies, not just references.
     public static class Uses
     {
+        // Only a signature names it: the constraint on Maker<T> still needs OnlyInSignature's constructor.
+        public static Maker<OnlyInSignature> Made;
+
         public static object Constants_()
         {
             var values = new object[]
@@ -52,6 +55,7 @@ namespace Consumer
             Methods.Reference("x");
             Methods.Value<Point>();
             Methods.Create<Derived>();
+            Methods.Create<OnlyConstructed>();
             Methods.Size<Point>();
             Methods.Naked<object, string>(null, null);
             Methods.Bounded(new Derived());

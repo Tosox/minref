@@ -13,7 +13,8 @@ For each (target framework, C# version) entry below:
 Plus "two-versions": one repository whose two consumers build against two versions of FeatureLib
 (a project per SDK release, as CAD plugins do). Each must get its own version's stub. And
 "keep-suggestion": a consumer using an enum only as a number, which no channel can see - init must
-fail naming the --keep line, and pass once it is given.
+fail naming the --keep line, and pass once it is given. And "fsharp": tests/FSharpConsumer, an F#
+project using the library.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -59,6 +60,21 @@ CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
   </ItemGroup>
   <ItemGroup Condition="'{runtime}' != 'legacy'">
     <Compile Remove="Polyfills.cs" />
+  </ItemGroup>
+</Project>
+"""
+
+FSHARP = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>Consumer</AssemblyName>
+    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Uses.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="FeatureLib" HintPath="lib\\FeatureLib.dll" Private="false" />
   </ItemGroup>
 </Project>
 """
@@ -140,6 +156,21 @@ def keep_suggestion(work):
     return ci_verify(repo, ci, [("Consumer.csproj", "net8.0")])
 
 
+def fsharp(work):
+    """An F# consumer: init finds .fsproj, and F# compiles the same against the stub."""
+    base = os.path.join(work, "fsharp")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    shutil.copytree(os.path.join(TESTS, "FSharpConsumer"), repo, dirs_exist_ok=True, ignore=shutil.ignore_patterns("bin", "obj"))
+    with open(os.path.join(repo, "FSharpConsumer.fsproj"), "w", encoding="utf-8") as f:
+        f.write(FSHARP)
+
+    init(repo)
+    return ci_verify(repo, ci, [("FSharpConsumer.fsproj", "net8.0")])
+
+
 # ----- steps -----
 
 def build_lib(source, tfm, lang, level, runtime, version, output):
@@ -193,7 +224,8 @@ def main():
     print(f"work directory: {work}", flush=True)
 
     jobs = [(e[0], lambda e=e: entry(work, *e)) for e in ENTRIES] + [("two-versions", lambda: two_versions(work)),
-                                                                ("keep-suggestion", lambda: keep_suggestion(work))]
+                                                                ("keep-suggestion", lambda: keep_suggestion(work)),
+                                                                ("fsharp", lambda: fsharp(work))]
 
     failed = []
     for name, job in jobs:

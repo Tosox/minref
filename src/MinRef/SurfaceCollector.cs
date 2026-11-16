@@ -48,6 +48,7 @@ namespace MinRef
                 {
                     CollectInheritance(module);
                     CollectReferences(module);
+                    CollectConstrainedArguments(module);
                     CollectNamedAttributeArguments(module);
 
                     if (_options.ScanNameof) CollectNameofTargets(module);
@@ -97,6 +98,87 @@ namespace MinRef
                 try { AddMember(member.Resolve() as IMemberDefinition); }
                 catch (AssemblyResolutionException) { }
             }
+        }
+
+        /// <summary>
+        /// `Create&lt;Derived&gt;()` with `where T : new()` needs Derived's public parameterless constructor,
+        /// yet the compiled call names only the type argument - the constructor leaves no reference. (The
+        /// F# consumer found it; the C# one also wrote `new Derived()` elsewhere, which hid it.) The
+        /// compiler checks constraints wherever a constructed generic appears, so every one the consumer
+        /// mentions - in bodies and in signatures - is matched against its parameters.
+        /// </summary>
+        private void CollectConstrainedArguments(ModuleDefinition module)
+        {
+            foreach (var type in module.GetTypes())
+            {
+                CheckConstraints(type.BaseType);
+                foreach (var implementation in type.Interfaces) CheckConstraints(implementation.InterfaceType);
+                foreach (var field in type.Fields) CheckConstraints(field.FieldType);
+                foreach (var property in type.Properties) CheckConstraints(property.PropertyType);
+                foreach (var @event in type.Events) CheckConstraints(@event.EventType);
+
+                foreach (var method in type.Methods)
+                {
+                    CheckConstraints(method.ReturnType);
+                    foreach (var parameter in method.Parameters) CheckConstraints(parameter.ParameterType);
+                    if (!method.HasBody) continue;
+
+                    foreach (var variable in method.Body.Variables) CheckConstraints(variable.VariableType);
+                    foreach (var instruction in method.Body.Instructions)
+                    {
+                        switch (instruction.Operand)
+                        {
+                            case MethodReference called: CheckConstraints(called); break;
+                            case FieldReference field: CheckConstraints(field.DeclaringType); break;
+                            case TypeReference named: CheckConstraints(named); break;
+                        }
+                    }
+                }
+            }
+        }
+
+        private void CheckConstraints(MethodReference method)
+        {
+            CheckConstraints(method.DeclaringType);
+            if (!(method is GenericInstanceMethod instance)) return;
+
+            foreach (var argument in instance.GenericArguments) CheckConstraints(argument);
+            KeepConstructed(instance.GenericArguments, TryResolve(() => instance.ElementMethod.Resolve())?.GenericParameters);
+        }
+
+        private void CheckConstraints(TypeReference type)
+        {
+            for (; type is TypeSpecification specification; type = specification.ElementType)
+            {
+                if (!(type is GenericInstanceType instance)) continue;
+
+                foreach (var argument in instance.GenericArguments) CheckConstraints(argument);
+                KeepConstructed(instance.GenericArguments, TryResolve(() => instance.ElementType.Resolve())?.GenericParameters);
+            }
+        }
+
+        /// <summary>A target type filling a `new()` parameter keeps the constructor that satisfies it.</summary>
+        private void KeepConstructed(IList<TypeReference> arguments, IList<GenericParameter> parameters)
+        {
+            if (parameters == null) return;
+
+            for (var i = 0; i < arguments.Count && i < parameters.Count; i++)
+            {
+                if (!parameters[i].HasDefaultConstructorConstraint || !(Resolve(arguments[i]) is TypeDefinition target)) continue;
+
+                foreach (var constructor in target.Methods.Where(m => m.IsConstructor && !m.IsStatic && !m.HasParameters))
+                    AddMember(constructor);
+            }
+        }
+
+        /// <summary>
+        /// The generic's own definition, for its constraints: it may live anywhere - Activator.CreateInstance
+        /// is in the BCL - so it is read, never kept, and one that cannot be found is skipped.
+        /// </summary>
+        private static T TryResolve<T>(Func<T> resolve) where T : class
+        {
+            try { return resolve(); }
+            catch (AssemblyResolutionException) { return null; }
         }
 
         /// <summary>
