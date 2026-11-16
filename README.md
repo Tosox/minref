@@ -65,7 +65,11 @@ rerunning `init`, and a `$(GameDir)` that differs between machines never ends up
 Assemblies the target framework provides and NuGet `packages` folders are never stubbed. The
 framework's are recognised by the keys .NET signs them with (Unity's and Mono's copies of `mscorlib`
 and `System.*` carry the same), not by name, so a vendor's `Microsoft.Office.Interop.Excel.dll` or
-`Microsoft.Web.WebView2.Core.dll` is stubbed like any other. `--target` stubs one regardless.
+`Microsoft.Web.WebView2.Core.dll` is stubbed like any other. `--target` stubs one regardless. A COM
+interop reference with `EmbedInteropTypes` is never stubbed: the compiler copies its interfaces into
+your assembly, and COM calls them by position, so they must come from the real one. Neither is a
+library merged into your output after compiling (ILRepack, ILMerge): it ships inside your DLL, so `init`
+keeps it real and committed, and says so.
 
 `init` takes `--out` for a different stubs directory, `--project <csproj>` (repeatable) to switch
 only some projects - for instance when another one cannot build on this machine -

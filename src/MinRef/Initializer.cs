@@ -77,6 +77,10 @@ namespace MinRef
             var unbuilt = consumers.FirstOrDefault(c => !File.Exists(c.TargetPath));
             if (unbuilt != null) return Fail($"{unbuilt.Project} built, but {unbuilt.TargetPath} is not there");
 
+            var merged = ConsumerProjects.RemoveMerged(consumers);
+            if (merged.Count > 0)
+                Console.WriteLine($"merged into a build output (ILRepack/ILMerge), so kept real and committed: {string.Join(", ", merged)}");
+
             var debug = ScratchDirectory();
             try
             {
@@ -135,32 +139,50 @@ namespace MinRef
             var scratch = ScratchDirectory();
             var failed = false;
 
-            var builds = consumers.Select(c => (Consumer: c, Configuration: "Release", Real: c.TargetPath))
-                .Concat(consumers.Where(c => c.DebugTargetPath != null).Select(c => (Consumer: c, Configuration: "Debug", Real: c.DebugTargetPath)))
+            var builds = consumers.Select(c => (Consumer: c, Configuration: "Release", Real: c.TargetPath, InScratch: false))
+                .Concat(consumers.Where(c => c.DebugTargetPath != null)
+                    .Select(c => (Consumer: c, Configuration: "Debug", Real: c.DebugTargetPath, InScratch: c.DebugInScratch)))
                 .ToList();
 
             try
             {
                 for (var i = 0; i < builds.Count; i++)
                 {
-                    var (consumer, configuration, real) = builds[i];
+                    var (consumer, configuration, real, inScratch) = builds[i];
                     var output = Path.Combine(scratch, i.ToString());
+                    var framework = consumer.MultiTargeted ? new[] { "-f", consumer.Framework } : new string[0];
 
-                    var extra = new List<string> { "-p:MinRefUseReal=false", "-o", output };
-                    if (consumer.MultiTargeted) extra.AddRange(new[] { "-f", consumer.Framework });
-                    if (!MSBuild.Build(consumer.Project, configuration, out var log, extra.ToArray()))
+                    // In place, where the project's own steps expect it (XUnity's ILRepack works in
+                    // bin\$(Configuration)\$(TargetFramework)): the real output is set aside to compare against,
+                    // and rebuilt afterwards - a stub build copies nothing to the output and must not stay there.
+                    var expected = real;
+                    if (!inScratch)
+                    {
+                        Directory.CreateDirectory(output);
+                        expected = Path.Combine(output, Path.GetFileName(real));
+                        File.Copy(real, expected, true);
+                    }
+
+                    var extra = new List<string> { "-p:MinRefUseReal=false" }.Concat(framework).ToList();
+                    if (inScratch) extra.AddRange(new[] { "-o", output });
+
+                    var built = MSBuild.Build(consumer.Project, configuration, out var log, extra.ToArray());
+                    var actual = inScratch ? Path.Combine(output, Path.GetFileName(real)) : real;
+
+                    if (built)
+                    {
+                        Console.WriteLine();
+                        failed |= Verifier.Run(new VerifyOptions { Expected = expected, Actual = actual }) != 0;
+                    }
+
+                    if (!inScratch && !MSBuild.Build(consumer.Project, configuration, framework))
+                        Console.Error.WriteLine($"warning: could not rebuild {Path.GetFileName(consumer.Project)} {configuration} against the real assemblies");
+
+                    if (!built)
                     {
                         SuggestKeep(log, consumers, keep);
                         return false;
                     }
-
-                    Console.WriteLine();
-                    var verified = Verifier.Run(new VerifyOptions
-                    {
-                        Expected = real,
-                        Actual = Path.Combine(output, Path.GetFileName(real)),
-                    });
-                    failed |= verified != 0;
                 }
             }
             finally
@@ -282,6 +304,8 @@ namespace MinRef
                 return 0;
             }
 
+            ConsumerProjects.RemoveMerged(consumers);
+
             // Inside the Release build that triggered this, which has already restored.
             var debug = ScratchDirectory();
             try
@@ -311,9 +335,18 @@ namespace MinRef
             for (var i = 0; i < consumers.Count; i++)
             {
                 var consumer = consumers[i];
+                var framework = consumer.MultiTargeted ? consumer.Framework : null;
+
+                // In place, where the project expects it: a redirected output broke builds that spell their
+                // own path out (XUnity's ILRepack works in bin\$(Configuration)\$(TargetFramework)). Into a
+                // scratch directory only when Debug would overwrite the Release output MinRef reads (HugsLib
+                // builds both into the mod folder).
+                var inPlace = MSBuild.GetProperty(consumer.Project, "TargetPath", "Debug", framework);
+                var shared = inPlace.Length == 0 || string.Equals(inPlace, consumer.TargetPath, StringComparison.OrdinalIgnoreCase);
                 var output = Path.Combine(scratch, i.ToString());
 
-                var args = new List<string> { "build", consumer.Project, "-c", "Debug", "-nologo", "-v", "q", "-o", output };
+                var args = new List<string> { "build", consumer.Project, "-c", "Debug", "-nologo", "-v", "q" };
+                if (shared) args.AddRange(new[] { "-o", output });
 
                 // A portable PDB holds the using directives (CollectImports), so one replaces a Windows PDB.
                 // Never added where there is none: with no debug information at all the compiler emits other
@@ -324,10 +357,11 @@ namespace MinRef
                 if (consumer.MultiTargeted) args.AddRange(new[] { "-f", consumer.Framework });
                 if (!restore) args.Add("--no-restore");
 
-                var built = Path.Combine(output, Path.GetFileName(consumer.TargetPath));
+                var built = shared ? Path.Combine(output, Path.GetFileName(consumer.TargetPath)) : inPlace;
                 if (MSBuild.Dotnet(args).Code == 0 && File.Exists(built))
                 {
                     consumer.DebugTargetPath = built;
+                    consumer.DebugInScratch = shared;
                     continue;
                 }
 

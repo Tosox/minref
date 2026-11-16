@@ -232,7 +232,9 @@ namespace MinRef
             {
                 foreach (var name in namespaces)
                 {
-                    var holders = TargetAssemblies().Where(a => a.MainModule.Types.Any(t => IsVisible(t) && InNamespace(t, name))).ToList();
+                    // Internal types count too: a namespace exists for the compiler if any type is in it or
+                    // below it (BepInEx.IL2CPP only holds the internal BepInEx.IL2CPP.RuntimeFixes.RedirectStdErrFix).
+                    var holders = TargetAssemblies().Where(a => a.MainModule.Types.Any(t => t.Name != "<Module>" && InNamespace(t, name))).ToList();
                     if (holders.Count == 0) continue;   // the framework's, or the consumer's own
 
                     var compiled = holders.Where(a => referenced.Contains(VersionKey(a.Name))).ToList();
@@ -240,9 +242,11 @@ namespace MinRef
 
                     if (_surface.Types.Any(t => !t.IsNested && InNamespace(t, name) && compiled.Contains(t.Module.Assembly))) continue;
 
+                    // A visible one when there is one, the smallest.
                     AddType(compiled.SelectMany(a => a.MainModule.Types)
-                        .Where(t => IsVisible(t) && InNamespace(t, name))
-                        .OrderBy(t => t.Methods.Count + t.Fields.Count + t.Properties.Count + t.Events.Count + t.NestedTypes.Count)
+                        .Where(t => t.Name != "<Module>" && InNamespace(t, name))
+                        .OrderBy(t => IsVisible(t) ? 0 : 1)
+                        .ThenBy(t => t.Methods.Count + t.Fields.Count + t.Properties.Count + t.Events.Count + t.NestedTypes.Count)
                         .First());
                 }
             }
@@ -701,7 +705,16 @@ namespace MinRef
         private IEnumerable<AssemblyDefinition> TargetAssemblies() =>
             _targets.Where(_assemblies.ContainsKey).SelectMany(t => _assemblies[t]);
 
-        private bool IsTarget(TypeDefinition type) => type != null && _targets.Contains(type.AssemblyName());
+        /// <summary>
+        /// A type of one of the loaded target assemblies - by instance, not by name: a consumer project can
+        /// build an assembly named like a target (XUnity.AutoTranslator builds its own UnityEngine proxy),
+        /// and by name its own types counted as the target's, entered the surface, and were written from a
+        /// module already closed ("Stream was not readable").
+        /// </summary>
+        private bool IsTarget(TypeDefinition type) => type != null && TargetInstances.Contains(type.Module.Assembly);
+
+        private HashSet<AssemblyDefinition> TargetInstances => _targetInstances ?? (_targetInstances = new HashSet<AssemblyDefinition>(TargetAssemblies()));
+        private HashSet<AssemblyDefinition> _targetInstances;
 
         /// <summary>A property or field by name, on the type or a base it inherits it from; setters for properties.</summary>
         private IEnumerable<IMemberDefinition> NamedMembersUpTheChain(TypeDefinition type, string name)

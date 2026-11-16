@@ -16,7 +16,8 @@ namespace MinRef
         /// <param name="output">What the build printed - the compiler errors, when it failed.</param>
         public static bool Build(string project, string configuration, out string output, params string[] extra)
         {
-            Console.WriteLine($"building {Path.GetFileName(project)} {configuration}{(extra.Length > 0 ? " against the stubs" : "")}");
+            var stubs = extra.Contains("-p:MinRefUseReal=false");
+            Console.WriteLine($"building {Path.GetFileName(project)} {configuration}{(stubs ? " against the stubs" : "")}");
 
             var result = Dotnet(new[] { "build", project, "-c", configuration, "-nologo", "-v", "q" }.Concat(extra));
             output = result.Output;
@@ -27,10 +28,13 @@ namespace MinRef
             return false;
         }
 
-        public static string GetProperty(string project, string name, string configuration = "Release")
+        public static string GetProperty(string project, string name, string configuration = "Release", string framework = null)
         {
             // Two properties, because MSBuild prints a lone one as bare text rather than JSON.
-            var result = Dotnet(new[] { "msbuild", project, "-p:Configuration=" + configuration, "-getProperty:" + name, "-getProperty:MSBuildProjectName" });
+            var args = new List<string> { "msbuild", project, "-p:Configuration=" + configuration, "-getProperty:" + name, "-getProperty:MSBuildProjectName" };
+            if (framework != null) args.Add("-p:TargetFramework=" + framework);
+
+            var result = Dotnet(args);
             if (result.Code != 0) throw new InvalidOperationException($"could not evaluate {project}:\n{result.Output}");
 
             return Property(JsonDocument.Parse(result.Stdout).RootElement, name);

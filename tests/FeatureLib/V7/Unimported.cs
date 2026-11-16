@@ -7,3 +7,12 @@ namespace FeatureLib.Unimported
         public int Value;
     }
 }
+
+namespace FeatureLib.OnlyInternal.Below
+{
+    // The consumer imports FeatureLib.OnlyInternal, which holds no type itself - only this internal one
+    // below it (as BepInEx.IL2CPP does). The namespace exists for the compiler all the same.
+    internal class Hidden
+    {
+    }
+}

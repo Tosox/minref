@@ -16,8 +16,11 @@ namespace MinRef
         public bool MultiTargeted;
         public string TargetPath;
 
-        /// <summary>The Debug build's output, in a scratch directory, read as well; null when Debug does not build.</summary>
+        /// <summary>The Debug build's output, read as well; null when Debug does not build.</summary>
         public string DebugTargetPath;
+
+        /// <summary>Debug was built in a scratch directory, not in place: its output would be the Release one.</summary>
+        public bool DebugInScratch;
 
         /// <summary>The references it would lose in CI: files referenced by path, outside any package.</summary>
         public List<StubbedReference> References = new List<StubbedReference>();
@@ -64,6 +67,40 @@ namespace MinRef
             // A project with nothing to stub at one framework may still need the stubs at another.
             var used = new HashSet<string>(consumers.Where(c => c.References.Count > 0).Select(c => c.Project));
             return consumers.Where(c => used.Contains(c.Project)).ToList();
+        }
+
+        /// <summary>
+        /// References merged into a project's output after compiling (ILRepack, ILMerge): the output defines
+        /// the library's types itself and no longer references it. Such a library ships inside the output,
+        /// so it must stay real - a CI build would merge the stub, `throw null` and all (XUnity.AutoTranslator's
+        /// DeepL translator merges MiscUtilities; read from the merged output, it also looked unused).
+        /// Taken out of the references like --exclude; returns their names. Asked after the real build.
+        /// </summary>
+        public static List<string> RemoveMerged(List<Consumer> consumers)
+        {
+            var merged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var consumer in consumers.Where(c => File.Exists(c.TargetPath)))
+            {
+                using (var output = ModuleDefinition.ReadModule(consumer.TargetPath))
+                {
+                    var referenced = new HashSet<string>(output.AssemblyReferences.Select(r => r.Name), StringComparer.OrdinalIgnoreCase);
+                    var defined = new HashSet<string>(output.Types.Select(t => t.FullName), StringComparer.Ordinal);
+
+                    foreach (var reference in consumer.References.Where(r => !referenced.Contains(r.Assembly) && !merged.Contains(r.Assembly)))
+                    {
+                        try
+                        {
+                            using (var library = ModuleDefinition.ReadModule(reference.File))
+                                if (library.Types.Any(t => t.IsPublic && defined.Contains(t.FullName))) merged.Add(reference.Assembly);
+                        }
+                        catch (BadImageFormatException) { }
+                    }
+                }
+            }
+
+            foreach (var consumer in consumers) consumer.References.RemoveAll(r => merged.Contains(r.Assembly));
+            return merged.OrderBy(m => m, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
         /// <summary>
@@ -172,6 +209,11 @@ namespace MinRef
                 try { using (var a = AssemblyDefinition.ReadAssembly(file)) assembly = AssemblyNameReference.Parse(a.Name.FullName); }
                 catch (BadImageFormatException) { continue; }
                 if (IsFramework(assembly) && !targets.Contains(assembly.Name)) continue;
+
+                // Embedded interop types (NoPIA): the compiler copies COM interfaces out of the reference into
+                // the consumer, so no reference to it is left to read, and a trimmed interface would embed
+                // with methods missing or out of order - COM calls by vtable slot. Never stubbed.
+                if (MSBuild.Metadata(item, "EmbedInteropTypes").Equals("true", StringComparison.OrdinalIgnoreCase)) continue;
 
                 consumer.References.Add(new StubbedReference
                 {

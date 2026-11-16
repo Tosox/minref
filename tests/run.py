@@ -21,6 +21,8 @@ assembly no framework provides, like Office interop or WebView2 - must be stubbe
 referenced DLL the consumer also embeds, which must stay committed. And "copy-local": a reference
 the release ships by copy - init must warn, and --exclude must keep it real and committed. And
 "msbuild": the net472 entry through Visual Studio's MSBuild.exe (init --msbuild vs); SKIP without it.
+And "nopia": a COM interop reference with EmbedInteropTypes, which must never be stubbed. And
+"merged": a library merged into the output (as ILRepack does), which must stay real and committed.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -410,6 +412,118 @@ def msbuild(work):
         raise Skip("no Visual Studio here (vswhere)")
     return entry(work, "msbuild", "net472", "7.3", 7, "modern", init_args=("--msbuild", "vs"))
 
+NOPIA_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>Consumer</AssemblyName>
+    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FeatureLib" HintPath="lib\\FeatureLib.dll" Private="false" />
+    <Reference Include="FakeOffice" HintPath="interop\\FakeOffice.dll" EmbedInteropTypes="true" Private="false" />
+  </ItemGroup>
+</Project>
+"""
+
+NOPIA_INTEROP = """using System.Runtime.InteropServices;
+[assembly: ImportedFromTypeLib("FakeOffice")]
+[assembly: Guid("6a1f8f2e-0e57-4c8d-9f1b-6e2d6b5b1c01")]
+namespace FakeOffice
+{
+    [ComImport, Guid("6a1f8f2e-0e57-4c8d-9f1b-6e2d6b5b1c02"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IWorkbook { void First(); int Second(); void Third(); }
+}
+"""
+
+
+def nopia(work):
+    """Office-style interop with EmbedInteropTypes: never stubbed, so it stays committed and embeds whole."""
+    base = os.path.join(work, "nopia")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    interop = os.path.join(base, "interop")
+    os.makedirs(interop)
+    with open(os.path.join(interop, "FakeOffice.csproj"), "w", encoding="utf-8") as f:
+        f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net472</TargetFramework></PropertyGroup></Project>\n')
+    with open(os.path.join(interop, "Interop.cs"), "w", encoding="utf-8") as f:
+        f.write(NOPIA_INTEROP)
+    run(["dotnet", "build", os.path.join(interop, "FakeOffice.csproj"), "-c", "Release", "-nologo", "-v", "q",
+         "-o", os.path.join(repo, "interop")])
+
+    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
+        f.write(NOPIA_CONSUMER)
+    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
+        f.write("public static class Uses { public static int Run(object o) => ((FakeOffice.IWorkbook)o).Second() + new FeatureLib.Derived().Value; }\n")
+
+    init(repo)
+    if os.path.exists(os.path.join(repo, "Stubs", "FakeOffice.dll")):
+        raise Failure("an embedded interop assembly was stubbed", "")
+    with open(os.path.join(repo, ".gitignore"), encoding="utf-8") as f:
+        if "interop" in f.read():
+            raise Failure("an embedded interop assembly was gitignored", "")
+
+    # CI: FeatureLib gone, the interop assembly committed.
+    shutil.copytree(repo, ci, ignore=shutil.ignore_patterns("bin", "obj", "lib"))
+    run(["dotnet", "build", os.path.join(ci, "Consumer.csproj"), "-c", "Release", "-nologo", "-v", "q", "-p:MinRefAutoRegenerate=false"])
+    built = lambda r: os.path.join(r, "bin", "Release", "net472", "Consumer.dll")
+    code, out = run(["dotnet", MINREF, "verify", built(repo), built(ci)], check=False)
+    if code != 0:
+        raise Failure("CI build differs", out)
+    return out.strip().splitlines()[-1]
+
+MERGED_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <AssemblyName>Consumer</AssemblyName>
+    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+    <NoWarn>$(NoWarn);CS0436</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FeatureLib" HintPath="lib\\FeatureLib.dll" Private="false" />
+    <Reference Include="Merged" HintPath="lib\\Merged.dll" />
+    <!-- merged-src/Json.cs is compiled in (the SDK's default items): what ILRepack leaves behind - the
+         library's types inside the output, and no reference to it. -->
+  </ItemGroup>
+</Project>
+"""
+
+
+def merged(work):
+    """A library merged into the output (ILRepack): the output defines its types and no longer references it.
+    It ships inside the output, so init must keep it real and committed."""
+    base = os.path.join(work, "merged")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, lib = os.path.join(base, "repo"), os.path.join(base, "repo", "lib")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", lib)
+    source = "namespace Merged { public static class Json { public static string Write(object o) => \"{}\"; } }\n"
+    library = os.path.join(base, "merged-lib")
+    os.makedirs(library)
+    with open(os.path.join(library, "Merged.csproj"), "w", encoding="utf-8") as f:
+        f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup></Project>\n')
+    with open(os.path.join(library, "Json.cs"), "w", encoding="utf-8") as f:
+        f.write(source)
+    run(["dotnet", "build", os.path.join(library, "Merged.csproj"), "-c", "Release", "-nologo", "-v", "q", "-o", lib])
+
+    os.makedirs(os.path.join(repo, "merged-src"))
+    with open(os.path.join(repo, "merged-src", "Json.cs"), "w", encoding="utf-8") as f:
+        f.write(source)
+    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
+        f.write(MERGED_CONSUMER)
+    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
+        f.write("public static class Uses { public static string Run() => Merged.Json.Write(new FeatureLib.Derived()); }\n")
+
+    code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
+    if code != 0 or "merged into a build output" not in out or "Merged" not in out.split("merged into a build output", 1)[1].split("\n")[0]:
+        raise Failure("init did not recognise the merged library", out)
+    with open(os.path.join(repo, ".gitignore"), encoding="utf-8") as f:
+        ignored = f.read()
+    if "Merged" in ignored or os.path.exists(os.path.join(repo, "Stubs", "Merged.dll")):
+        raise Failure("the merged library was stubbed or untracked", ignored)
+    return [l for l in out.splitlines() if l.startswith("OK:")][-1]
+
 
 # ----- steps -----
 
@@ -471,7 +585,9 @@ def main():
                                                                 ("xaml", lambda: xaml(work)),
                                                                 ("facade", lambda: facade(work)),
                                                                 ("copy-local", lambda: copy_local(work)),
-                                                                ("msbuild", lambda: msbuild(work))]
+                                                                ("msbuild", lambda: msbuild(work)),
+                                                                ("nopia", lambda: nopia(work)),
+                                                                ("merged", lambda: merged(work))]
 
     failed = []
     for name, job in jobs:

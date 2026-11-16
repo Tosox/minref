@@ -204,7 +204,12 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
             var members = surface.Members.Count(m => m.DeclaringType.Module.Assembly == assembly);
 
             var path = Path.Combine(output, file + ".dll");
-            AssemblyTrimmer.Write(assembly, surface, path);
+            try { AssemblyTrimmer.Write(assembly, surface, path); }
+            catch (Exception ex) when (!(ex is IOException))
+            {
+                // Cecil's own messages ("Stream was not readable") do not say which of many assemblies.
+                throw new InvalidOperationException($"writing {file} (from {assembly.MainModule.FileName}): {ex.Message}", ex);
+            }
             RepositoryFiles.WriteIfChanged(Path.Combine(output, file + ListingExtension), AssemblyTrimmer.Listing(assembly));
 
             var size = new FileInfo(path).Length / 1024.0;

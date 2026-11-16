@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using FeatureLib;
 using FeatureLib.Unimported;   // unused on purpose: the namespace must still exist in the stub
+using FeatureLib.OnlyInternal;  // likewise, though only an internal type below it makes it exist
 
 namespace Consumer
 {

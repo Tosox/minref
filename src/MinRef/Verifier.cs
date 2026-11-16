@@ -19,8 +19,8 @@ namespace MinRef
     {
         public static int Run(VerifyOptions options)
         {
-            var expected = Read(options.Expected, options.Targets);
-            var actual = Read(options.Actual, options.Targets);
+            var expected = Normalized(Read(options.Expected, options.Targets));
+            var actual = Normalized(Read(options.Actual, options.Targets));
 
             var scope = options.Targets.Count > 0
                 ? "into " + string.Join(", ", options.Targets.OrderBy(t => t, StringComparer.Ordinal))
@@ -110,6 +110,28 @@ namespace MinRef
             public SortedDictionary<string, string> Bodies = new SortedDictionary<string, string>(StringComparer.Ordinal);
             public SortedSet<string> Baml = new SortedSet<string>(StringComparer.Ordinal);
         }
+
+        /// <summary>
+        /// A merge tool renames the helper types it would otherwise duplicate with a fresh GUID each build -
+        /// ILRepack's `&lt;c4480d1e-...&gt;&lt;PrivateImplementationDetails&gt;` - so two real builds already differ
+        /// there (XUnity's Plugin.Core). Only such random GUIDs are blanked; nothing a stub could change.
+        /// </summary>
+        private static Snapshot Normalized(Snapshot snapshot)
+        {
+            string N(string text) => RandomGuid.Replace(text, "<guid>");
+
+            var result = new Snapshot();
+            foreach (var s in snapshot.Assemblies) result.Assemblies.Add(N(s));
+            foreach (var s in snapshot.Types) result.Types.Add(N(s));
+            foreach (var s in snapshot.Members) result.Members.Add(N(s));
+            foreach (var s in snapshot.Attributes) result.Attributes.Add(N(s));
+            foreach (var s in snapshot.Baml) result.Baml.Add(s);
+            foreach (var body in snapshot.Bodies) result.Bodies[N(body.Key)] = N(body.Value);
+            return result;
+        }
+
+        private static readonly System.Text.RegularExpressions.Regex RandomGuid =
+            new System.Text.RegularExpressions.Regex("<[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}>");
 
         private static Snapshot Read(string path, HashSet<string> targets)
         {

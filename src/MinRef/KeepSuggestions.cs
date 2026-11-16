@@ -19,8 +19,8 @@ namespace MinRef
         // any of the quotes the translations use.
         private const string Quoted = "[‘'\"„“«]([^‘’'\"„“”«»]+)[’'\"“”»]";
 
-        /// <summary>A name that does not exist: CS0103, CS0246, CS0234 (first quoted), BC30451 and BC30002.</summary>
-        private static readonly Regex MissingName = new Regex(@"error (CS0103|CS0246|CS0234|BC30451|BC30002):[^\r\n]*?" + Quoted);
+        /// <summary>An unqualified name that does not exist: CS0103, CS0246, BC30451 and BC30002.</summary>
+        private static readonly Regex MissingName = new Regex(@"error (CS0103|CS0246|BC30451|BC30002):[^\r\n]*?" + Quoted);
 
         /// <summary>CS0234: 'Name' does not exist in the namespace 'Namespace' - a type, or a namespace in it.</summary>
         private static readonly Regex MissingInNamespace = new Regex(@"error CS0234:[^\r\n]*?" + Quoted + "[^\r\n]*?" + Quoted);
@@ -44,14 +44,20 @@ namespace MinRef
                 foreach (var type in types.Where(t => SimpleName(t.Name) == match.Groups[2].Value))
                     lines.Add(type.FullName);
 
-            // A namespace only a using directive names (without a portable PDB MinRef cannot see those):
-            // its smallest type makes it exist. CS0234 gives it qualified, CS0246 a top-level one.
-            var namespaces = MissingInNamespace.Matches(buildOutput).Cast<Match>().Select(m => m.Groups[2].Value + "." + m.Groups[1].Value)
+            // CS0234 names it qualified - N.X, a type or a namespace, never any X elsewhere (that suggested
+            // Il2CppInterop.Runtime.IL2CPP for `using BepInEx.IL2CPP;`). A namespace only a using directive
+            // names (without a portable PDB MinRef cannot see those) exists once any type in it or below it
+            // does - internal ones too; the smallest, a public one when there is one. CS0246 gives a top-level one.
+            var qualified = MissingInNamespace.Matches(buildOutput).Cast<Match>().Select(m => m.Groups[2].Value + "." + m.Groups[1].Value).ToList();
+            foreach (var type in types.Where(t => qualified.Contains(t.FullName))) lines.Add(type.FullName);
+
+            var namespaces = qualified.Where(q => !types.Any(t => t.FullName == q))
                 .Concat(MissingName.Matches(buildOutput).Cast<Match>().Where(m => m.Groups[1].Value == "CS0246").Select(m => m.Groups[2].Value));
             foreach (var name in namespaces.Distinct())
             {
-                var smallest = types.Where(t => !t.IsNested && t.IsPublic && (t.Namespace == name || t.Namespace.StartsWith(name + ".", StringComparison.Ordinal)))
-                    .OrderBy(t => t.Methods.Count + t.Fields.Count + t.Properties.Count + t.Events.Count + t.NestedTypes.Count)
+                var smallest = types.Where(t => !t.IsNested && t.Name != "<Module>" && (t.Namespace == name || t.Namespace.StartsWith(name + ".", StringComparison.Ordinal)))
+                    .OrderBy(t => t.IsPublic ? 0 : 1)
+                    .ThenBy(t => t.Methods.Count + t.Fields.Count + t.Properties.Count + t.Events.Count + t.NestedTypes.Count)
                     .FirstOrDefault();
                 if (smallest != null) lines.Add(smallest.FullName);
             }
