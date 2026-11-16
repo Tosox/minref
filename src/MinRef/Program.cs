@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 
 namespace MinRef
 {
@@ -102,10 +103,34 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
             Environment.CurrentDirectory = Path.GetFullPath(directory);
             var saved = File.ReadAllLines(ArgsFile).Where(l => l.Length > 0).ToList();
 
-            // Stubs made by init name the projects, not the assemblies: those are re-read on every run.
-            return saved.Contains(Initializer.ProjectOption)
-                ? Initializer.Regenerate(saved, Environment.CurrentDirectory)
-                : Generate(saved);
+            // A parallel build (Visual Studio's default) ends every project with its own regenerate of the
+            // same stubs. Run side by side, they did all the work twice and built each project in Debug
+            // twice, into one obj\Debug. One at a time instead: the next finds the stubs current, or
+            // regenerates from the newest outputs.
+            using (var mutex = new Mutex(false, "MinRef-" + RegenerateStamp.Key(Environment.CurrentDirectory)))
+            {
+                try
+                {
+                    if (!mutex.WaitOne(TimeSpan.FromMinutes(5)))
+                    {
+                        Console.Error.WriteLine("warning: another regenerate of these stubs has run for 5 minutes; skipped");
+                        return 0;
+                    }
+                }
+                catch (AbandonedMutexException) { }   // its holder died mid-run; the mutex is ours now
+
+                try
+                {
+                    // Stubs made by init name the projects, not the assemblies: those are re-read on every run.
+                    return saved.Contains(Initializer.ProjectOption)
+                        ? Initializer.Regenerate(saved, Environment.CurrentDirectory)
+                        : Generate(saved);
+                }
+                finally
+                {
+                    mutex.ReleaseMutex();
+                }
+            }
         }
 
         /// <param name="saveArgs">False when the caller records its own way to regenerate (init).</param>

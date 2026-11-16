@@ -48,13 +48,15 @@ namespace MinRef
             }).ToList();
         }
 
+        /// <summary>A short name for one stubs directory, the same from any process.</summary>
+        public static string Key(string stubs) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(stubs).ToUpperInvariant())), 0, 8);
+
         private static string StampPath(string stubs)
         {
             var directory = Path.Combine(Path.GetTempPath(), "minref");
             Directory.CreateDirectory(directory);
-
-            var key = SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(stubs).ToUpperInvariant()));
-            return Path.Combine(directory, Convert.ToHexString(key, 0, 8) + ".stamp");
+            return Path.Combine(directory, Key(stubs) + ".stamp");
         }
     }
 }
