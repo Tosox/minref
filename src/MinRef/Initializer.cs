@@ -117,8 +117,11 @@ namespace MinRef
             var props = Path.Combine(stubs, Program.PropsFile);
 
             foreach (var project in consumers.Select(c => c.Project).Distinct())
-                if (RepositoryFiles.AddImport(project, props))
-                    Console.WriteLine($"imported {Program.PropsFile} into {Path.GetRelativePath(root, project)}");
+            {
+                var into = ImportInto(root, project, consumers.Where(c => c.Project == project).SelectMany(c => c.References));
+                if (RepositoryFiles.AddImport(into, props))
+                    Console.WriteLine($"imported {Program.PropsFile} into {Path.GetRelativePath(root, into)}");
+            }
 
             // A probe built from a property defined after the import (in Directory.Build.targets, say)
             // would read as missing here too, and this machine would quietly build against the stubs.
@@ -127,7 +130,54 @@ namespace MinRef
                     return Fail($"{project} does not see its real assemblies through {Program.PropsFile}. " +
                                 "Is a HintPath property defined after the import (Directory.Build.targets)?");
 
+            // And the other way round: in stub mode no reference may still name a real file. One the props
+            // never reached compiled the forced stub build against the real DLL, and it verified.
+            foreach (var consumer in consumers)
+            {
+                var stray = RealReferencesInStubMode(consumer);
+                if (stray != null)
+                    return Fail($"{consumer.Project} still references {stray} when building against the stubs: " +
+                                $"{Program.PropsFile} is imported before that reference is defined. Import it after.");
+            }
+
             return 0;
+        }
+
+        /// <summary>
+        /// Where the import goes: the project - or its Directory.Build.targets when that defines one of the
+        /// project's references. That file is imported after the project body, so MinRef.props imported
+        /// there ran before the reference existed, and its Update changed nothing.
+        /// </summary>
+        private static string ImportInto(string root, string project, IEnumerable<StubbedReference> references)
+        {
+            var targets = MSBuild.GetProperty(project, "DirectoryBuildTargetsPath");
+            if (string.IsNullOrEmpty(targets) || !File.Exists(targets) || !RepositoryFiles.IsInside(targets, root)) return project;
+
+            var identities = new HashSet<string>(references.Select(r => r.Identity), StringComparer.OrdinalIgnoreCase);
+            var defines = System.Xml.Linq.XDocument.Load(targets).Descendants()
+                .Any(e => e.Name.LocalName == "Reference" && identities.Contains((string)e.Attribute("Include") ?? ""));
+            return defines ? targets : project;
+        }
+
+        /// <summary>A real file a stub-mode evaluation still references, or null.</summary>
+        private static string RealReferencesInStubMode(Consumer consumer)
+        {
+            var real = new HashSet<string>(consumer.References.Where(r => !r.Unused).Select(r => Path.GetFullPath(r.File)), StringComparer.OrdinalIgnoreCase);
+            var args = new List<string> { "msbuild", consumer.Project, "-p:Configuration=Release", "-p:MinRefUseReal=false", "-getItem:Reference" };
+            if (consumer.MultiTargeted) args.Add("-p:TargetFramework=" + consumer.Framework);
+
+            var result = MSBuild.Dotnet(args);
+            if (result.Code != 0) throw new InvalidOperationException($"could not evaluate {consumer.Project}:\n{result.Output}");
+
+            var directory = Path.GetDirectoryName(consumer.Project);
+            foreach (var item in MSBuild.Items(System.Text.Json.JsonDocument.Parse(result.Stdout).RootElement, "Reference"))
+            {
+                var hint = MSBuild.Metadata(item, "HintPath");
+                var paths = new[] { hint.Length > 0 ? Path.GetFullPath(Path.Combine(directory, hint)) : null, MSBuild.Metadata(item, "FullPath") };
+                var found = paths.FirstOrDefault(p => !string.IsNullOrEmpty(p) && real.Contains(p));
+                if (found != null) return found;
+            }
+            return null;
         }
 
         /// <summary>

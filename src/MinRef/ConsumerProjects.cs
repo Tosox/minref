@@ -240,11 +240,15 @@ namespace MinRef
         /// <summary>
         /// How MinRef.props finds the real file. A HintPath built from a property ($(GameDir)\...) is kept
         /// as written, so it follows each machine's setting. Otherwise the resolved path is used: relative
-        /// to the props file when it is inside the repository, so it holds on every clone.
+        /// to the props file when it is inside the repository, so it holds on every clone. Not as written:
+        /// $(MSBuildThisFile...) - in MinRef.props it names MinRef.props, not the Directory.Build.props
+        /// the HintPath was written in.
         /// </summary>
         private static string Probe(string root, string stubs, string file, string written)
         {
-            if (written != null && written.TrimStart().StartsWith("$(")) return written.Trim();
+            if (written != null && written.TrimStart().StartsWith("$(") &&
+                written.IndexOf("MSBuildThisFile", StringComparison.OrdinalIgnoreCase) < 0)
+                return written.Trim();
             if (!RepositoryFiles.IsInside(file, root)) return file;
             return "$(MSBuildThisFileDirectory)" + RepositoryFiles.Relative(stubs, file);
         }

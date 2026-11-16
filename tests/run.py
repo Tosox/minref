@@ -25,6 +25,8 @@ And "nopia": a COM interop reference with EmbedInteropTypes, which must never be
 "merged": a library merged into the output (as ILRepack does), which must stay real and committed.
 And "publicizer": Krafs.Publicizer reading private members through versioned stubs. "vb" builds
 tests/VBConsumer (a .vbproj) against FeatureLib; "alias" an extern alias on a path reference.
+"strong-name" a full assembly name as Include, SpecificVersion on; "directory-props" and
+"directory-targets" the reference in a Directory.Build file instead of the project.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -634,6 +636,50 @@ def alias(work):
     init(repo)
     return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
 
+def strong_name(work):
+    """An old-style Include - the full assembly name - with SpecificVersion: the stub must match it exactly."""
+    base = os.path.join(work, "strong-name")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    write_consumer(repo, "netstandard2.0", "7.3", 7, "modern", "lib\\FeatureLib.dll")
+    replace_in(os.path.join(repo, "Consumer.csproj"), 'Include="FeatureLib"',
+               'Include="FeatureLib, Version=1.2.3.4, Culture=neutral, PublicKeyToken=null" SpecificVersion="true"')
+
+    init(repo)
+    return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
+
+
+def directory_build(work, file):
+    """The reference lives in a Directory.Build.props or .targets, not in the project: shared by every
+    project below it. .targets is imported after the project body - and after MinRef.props."""
+    name = "directory-" + file.split(".")[-1]
+    base = os.path.join(work, name)
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    write_consumer(os.path.join(repo, "Consumer"), "netstandard2.0", "7.3", 7, "modern", "unused")
+    replace_in(os.path.join(repo, "Consumer", "Consumer.csproj"),
+               '    <Reference Include="FeatureLib" HintPath="unused" Private="false" />\n', "")
+    with open(os.path.join(repo, file), "w", encoding="utf-8") as f:
+        f.write('<Project>\n  <ItemGroup>\n'
+                '    <Reference Include="FeatureLib" HintPath="$(MSBuildThisFileDirectory)lib\\FeatureLib.dll" Private="false" />\n'
+                '  </ItemGroup>\n</Project>\n')
+
+    init(repo)
+    return ci_verify(repo, ci, [(os.path.join("Consumer", "Consumer.csproj"), "netstandard2.0")])
+
+
+def replace_in(path, old, new):
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    if old not in text:
+        raise Failure(f"{path} has no {old!r}", text)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text.replace(old, new))
+
 
 # ----- steps -----
 
@@ -700,7 +746,10 @@ def main():
                                                                 ("merged", lambda: merged(work)),
                                                                 ("publicizer", lambda: publicizer(work)),
                                                                 ("vb", lambda: vb(work)),
-                                                                ("alias", lambda: alias(work))]
+                                                                ("alias", lambda: alias(work)),
+                                                                ("strong-name", lambda: strong_name(work)),
+                                                                ("directory-props", lambda: directory_build(work, "Directory.Build.props")),
+                                                                ("directory-targets", lambda: directory_build(work, "Directory.Build.targets"))]
 
     failed = []
     for name, job in jobs:
