@@ -145,7 +145,7 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
             RemoveStaleStubs(options.OutputDirectory, written);
 
             if (saveArgs)
-                File.WriteAllLines(Path.Combine(options.OutputDirectory, ArgsFile), options.ToArgs(options.OutputDirectory));
+                RepositoryFiles.WriteIfChanged(Path.Combine(options.OutputDirectory, ArgsFile), options.ToArgs(options.OutputDirectory));
 
             return 0;
         }
@@ -158,7 +158,7 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
 
             var path = Path.Combine(output, name + ".dll");
             AssemblyTrimmer.Write(assembly, surface, path);
-            File.WriteAllText(Path.Combine(output, name + ListingExtension), AssemblyTrimmer.Listing(assembly));
+            RepositoryFiles.WriteIfChanged(Path.Combine(output, name + ListingExtension), AssemblyTrimmer.Listing(assembly));
 
             var size = new FileInfo(path).Length / 1024.0;
             Console.WriteLine($"  {name,-32} {types,5} types {members,6} members {size,8:F1} KB");

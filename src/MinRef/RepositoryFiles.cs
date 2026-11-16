@@ -8,9 +8,31 @@ using System.Xml.Linq;
 
 namespace MinRef
 {
-    /// <summary>The edits init makes to a repository: one import per project, and .gitignore lines.</summary>
+    /// <summary>
+    /// The edits init makes to a repository - one import per project, and .gitignore lines - and how
+    /// MinRef writes its generated files.
+    /// </summary>
     internal static class RepositoryFiles
     {
+        // ----- generated files -----
+
+        /// <summary>
+        /// Writes only what differs. MinRef.props is imported by every consumer, so MSBuild counts it as a
+        /// compile input: rewritten unchanged by each regenerate, it made every Release build recompile,
+        /// which triggered the next regenerate - a loop that never settled (12 s for an unchanged build).
+        /// </summary>
+        public static void WriteIfChanged(string path, byte[] content)
+        {
+            if (File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(content)) return;
+            File.WriteAllBytes(path, content);
+        }
+
+        public static void WriteIfChanged(string path, string text) =>
+            WriteIfChanged(path, new UTF8Encoding(false).GetBytes(text));
+
+        public static void WriteIfChanged(string path, IEnumerable<string> lines) =>
+            WriteIfChanged(path, string.Concat(lines.Select(l => l + Environment.NewLine)));
+
         // ----- the import -----
 
         /// <summary>Adds the import before &lt;/Project&gt; and saves; false if the project already has it.</summary>

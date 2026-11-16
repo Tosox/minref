@@ -185,6 +185,12 @@ namespace MinRef
         /// </summary>
         public static int Regenerate(List<string> saved, string stubs)
         {
+            if (RegenerateStamp.IsCurrent(stubs))
+            {
+                Console.WriteLine("stubs are up to date");
+                return 0;
+            }
+
             var projects = Values(saved, ProjectOption).Select(Path.GetFullPath).ToList();
             var options = Without(saved, ProjectOption);
 
@@ -293,13 +299,18 @@ namespace MinRef
                 .ToList();
             foreach (var entry in entries)
                 entry.Unused = !File.Exists(Path.Combine(stubs, entry.Assembly + Program.ListingExtension));
-            File.WriteAllText(Path.Combine(stubs, Program.PropsFile), PropsWriter.Write(entries));
+            RepositoryFiles.WriteIfChanged(Path.Combine(stubs, Program.PropsFile), PropsWriter.Write(entries));
 
             // How to regenerate: the options, and the projects to re-ask - never this machine's paths.
             var saved = Rebase(options, stubs);
             foreach (var project in consumers.Select(c => c.Project).Distinct())
                 saved.AddRange(new[] { ProjectOption, RepositoryFiles.Relative(stubs, project) });
-            File.WriteAllLines(Path.Combine(stubs, Program.ArgsFile), saved);
+            RepositoryFiles.WriteIfChanged(Path.Combine(stubs, Program.ArgsFile), saved);
+
+            // Last, once every stub file is written: the stamp records them too.
+            RegenerateStamp.Record(stubs, consumers.Select(c => c.TargetPath)
+                .Concat(references.Select(r => r.File))
+                .Concat(Values(options, "--keep")));
 
             return 0;
         }

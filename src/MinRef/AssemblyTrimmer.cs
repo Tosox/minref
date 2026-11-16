@@ -45,8 +45,13 @@ namespace MinRef
             // kept body is IL. Saying so is what lets Cecil write it at all.
             module.Attributes |= ModuleAttributes.ILOnly;
 
-            // DeterministicMvid: the same surface gives the same bytes, so regenerating changes nothing in git.
-            assembly.Write(path, new WriterParameters { DeterministicMvid = true });
+            // DeterministicMvid: the same surface gives the same bytes, so regenerating changes nothing - in
+            // git, nor in the write time MSBuild sees.
+            using (var bytes = new MemoryStream())
+            {
+                assembly.Write(bytes, new WriterParameters { DeterministicMvid = true });
+                RepositoryFiles.WriteIfChanged(path, bytes.ToArray());
+            }
         }
 
         /// <summary>

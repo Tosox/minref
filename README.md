@@ -53,7 +53,9 @@ From then on, nothing changes in how you work:
   the stubs instead. Each reference keeps its own settings (`Publicize`, aliases), so a publicizer
   still applies. Existing workflows need no changes.
 - **Every local Release build refreshes `Stubs/`.** Start using a new API and the stubs pick it up;
-  commit them along with the code. `dotnet minref regenerate` refreshes by hand;
+  commit them along with the code. A build where nothing changed costs about half a second per
+  project: the refresh stops at once when its inputs are as it last saw them, and MinRef never rewrites a file
+  whose content is the same. `dotnet minref regenerate` refreshes by hand;
   `-p:MinRefAutoRegenerate=false` turns the automatic refresh off.
 
 `regenerate` re-reads the projects each time, so a reference you add later is picked up without
