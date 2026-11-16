@@ -417,9 +417,11 @@ namespace MinRef
                 .ToList();
             foreach (var entry in entries)
             {
+                // Whichever of StubPath's three forms generate wrote, by its listing.
                 var name = new Mono.Cecil.AssemblyNameReference(entry.Assembly, entry.Version);
-                entry.Stub = new[] { Program.StubName(name, true), Program.StubName(name, false) }
-                    .FirstOrDefault(stub => File.Exists(Path.Combine(stubs, stub + Program.ListingExtension)));
+                var file = Path.GetFileName(entry.File);
+                entry.Stub = new[] { Program.StubPath(name, file, true, false), Program.StubPath(name, file, false, true), Program.StubPath(name, file, false, false) }
+                    .FirstOrDefault(stub => File.Exists(Path.ChangeExtension(Path.Combine(stubs, stub), Program.ListingExtension)));
             }
             RepositoryFiles.WriteIfChanged(Path.Combine(stubs, Program.PropsFile), PropsWriter.Write(entries));
 

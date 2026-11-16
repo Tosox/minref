@@ -111,6 +111,9 @@ Stubs/
   ...
 ```
 
+Each stub keeps the original's file name (publicizers such as Krafs.Publicizer match by it). When your
+projects reference several versions of one assembly, each version gets a folder, `<Name>.<Version>/`.
+
 Each `.dll` is the real assembly with everything you do not use removed and every remaining method
 body replaced by `throw null`, marked `[ReferenceAssembly]` so no runtime will load it by mistake.
 Everything else about what is left stays exactly as it was - attributes, constants and default
@@ -145,7 +148,7 @@ dotnet minref generate \
   src/MyMod/bin/Release/MyMod.dll
 ```
 
-This writes `Stubs/<Assembly>.dll` and `Stubs/<Assembly>.api.txt` per assembly, and the
+This writes the trimmed DLL and its `.api.txt` per assembly, under the original's file name, and the
 `minref.args` that `regenerate` replays. To use them by hand, reference each DLL with
 `Private="false"`; `init` writes a `MinRef.props` that does it for you.
 

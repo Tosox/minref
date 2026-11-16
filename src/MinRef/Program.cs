@@ -174,12 +174,16 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
                 .OrderBy(a => a.Name.Name, StringComparer.Ordinal).ThenBy(a => a.Name.Version)
                 .ToList();
 
+            var fileNames = stubbed.GroupBy(a => Path.GetFileName(a.MainModule.FileName), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Select(a => a.Name.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count(), StringComparer.OrdinalIgnoreCase);
+
             var written = new List<string>();
             foreach (var assembly in stubbed)
             {
-                var file = StubName(assembly.Name, resolver.Assemblies[assembly.Name.Name].Count > 1);
-                WriteStub(assembly, surface, options.OutputDirectory, file);
-                written.Add(file);
+                var file = Path.GetFileName(assembly.MainModule.FileName);
+                var stub = StubPath(assembly.Name, file, resolver.Assemblies[assembly.Name.Name].Count > 1, fileNames[file] > 1);
+                WriteStub(assembly, surface, options.OutputDirectory, stub);
+                written.Add(Path.ChangeExtension(stub, ListingExtension));
             }
 
             RemoveStaleStubs(options.OutputDirectory, written);
@@ -191,48 +195,62 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
         }
 
         /// <summary>
-        /// The stub's file name without extension: the assembly name, or - when the references hold more
-        /// than one version of it, a project per SDK release - name and version, so neither overwrites the
-        /// other. The file name is free: what the compiler reads is the name inside.
+        /// Where the stub goes, relative to the stubs directory: under the original's file name, which
+        /// publicizers match by (Krafs.Publicizer's `Publicize Include="FeatureLib"` missed a stub named
+        /// FeatureLib.1.0.0.0.dll; SPT's hollowed.dll holds Assembly-CSharp). Several versions of one
+        /// assembly - a project per SDK release - get a folder each, Name.Version/; so do two assemblies
+        /// that share a file name.
         /// </summary>
-        public static string StubName(AssemblyNameReference assembly, bool versioned) =>
-            versioned ? $"{assembly.Name}.{assembly.Version}" : assembly.Name;
+        public static string StubPath(AssemblyNameReference assembly, string fileName, bool versioned, bool sharedFileName) =>
+            versioned ? $"{assembly.Name}.{assembly.Version}/{fileName}"
+          : sharedFileName ? $"{assembly.Name}/{fileName}"
+          : fileName;
 
-        private static void WriteStub(AssemblyDefinition assembly, Surface surface, string output, string file)
+        /// <param name="stub">The stub's path relative to <paramref name="output"/> (see StubPath).</param>
+        private static void WriteStub(AssemblyDefinition assembly, Surface surface, string output, string stub)
         {
             var types = surface.Types.Count(t => t.Module.Assembly == assembly);
             var members = surface.Members.Count(m => m.DeclaringType.Module.Assembly == assembly);
 
-            var path = Path.Combine(output, file + ".dll");
+            var path = Path.Combine(output, stub);
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
             try { AssemblyTrimmer.Write(assembly, surface, path); }
             catch (Exception ex) when (!(ex is IOException))
             {
                 // Cecil's own messages ("Stream was not readable") do not say which of many assemblies.
-                throw new InvalidOperationException($"writing {file} (from {assembly.MainModule.FileName}): {ex.Message}", ex);
+                throw new InvalidOperationException($"writing {stub} (from {assembly.MainModule.FileName}): {ex.Message}", ex);
             }
-            RepositoryFiles.WriteIfChanged(Path.Combine(output, file + ListingExtension), AssemblyTrimmer.Listing(assembly));
+            RepositoryFiles.WriteIfChanged(Path.ChangeExtension(path, ListingExtension), AssemblyTrimmer.Listing(assembly));
 
             var size = new FileInfo(path).Length / 1024.0;
-            Console.WriteLine($"  {file,-32} {types,5} types {members,6} members {size,8:F1} KB");
+            Console.WriteLine($"  {stub,-32} {types,5} types {members,6} members {size,8:F1} KB");
         }
 
         /// <summary>
         /// An assembly this run no longer needs. Only MinRef's own pairs are removed - a DLL with its
         /// listing beside it - so nothing else in the directory is ever touched.
         /// </summary>
+        /// <param name="current">The listings written, relative to <paramref name="output"/>.</param>
         private static void RemoveStaleStubs(string output, IEnumerable<string> current)
         {
-            var keep = new HashSet<string>(current, StringComparer.OrdinalIgnoreCase);
+            var keep = new HashSet<string>(current.Select(c => c.Replace('\\', '/')), StringComparer.OrdinalIgnoreCase);
 
-            foreach (var listing in Directory.GetFiles(output, "*" + ListingExtension))
+            foreach (var listing in Directory.GetFiles(output, "*" + ListingExtension, SearchOption.AllDirectories))
             {
-                var name = Path.GetFileName(listing);
-                name = name.Substring(0, name.Length - ListingExtension.Length);
-                if (keep.Contains(name)) continue;
+                var relative = Path.GetRelativePath(output, listing).Replace('\\', '/');
+                if (keep.Contains(relative)) continue;
 
                 File.Delete(listing);
-                File.Delete(Path.Combine(output, name + ".dll"));
-                Console.WriteLine($"  {name,-32} removed (no longer used)");
+                var stem = listing.Substring(0, listing.Length - ListingExtension.Length);
+                foreach (var extension in new[] { ".dll", ".exe" })
+                    File.Delete(stem + extension);
+
+                var folder = Path.GetDirectoryName(listing);
+                if (!string.Equals(Path.GetFullPath(folder), Path.GetFullPath(output), StringComparison.OrdinalIgnoreCase) &&
+                    !Directory.EnumerateFileSystemEntries(folder).Any())
+                    Directory.Delete(folder);
+
+                Console.WriteLine($"  {relative.Substring(0, relative.Length - ListingExtension.Length),-32} removed (no longer used)");
             }
         }
 

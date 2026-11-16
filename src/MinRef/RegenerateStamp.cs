@@ -35,7 +35,7 @@ namespace MinRef
         private static List<string> Lines(IEnumerable<string> inputs, string stubs)
         {
             var files = inputs
-                .Concat(Directory.GetFiles(stubs))
+                .Concat(Directory.GetFiles(stubs, "*", SearchOption.AllDirectories))
                 .Append(typeof(RegenerateStamp).Assembly.Location)
                 .Select(Path.GetFullPath)
                 .Distinct(StringComparer.OrdinalIgnoreCase)

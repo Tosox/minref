@@ -23,6 +23,7 @@ the release ships by copy - init must warn, and --exclude must keep it real and 
 "msbuild": the net472 entry through Visual Studio's MSBuild.exe (init --msbuild vs); SKIP without it.
 And "nopia": a COM interop reference with EmbedInteropTypes, which must never be stubbed. And
 "merged": a library merged into the output (as ILRepack does), which must stay real and committed.
+And "publicizer": Krafs.Publicizer reading private members through versioned stubs.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -163,8 +164,11 @@ def two_versions(work):
     write_consumer(os.path.join(repo, "B"), "netstandard2.1", "8.0", 8, "modern", "..\\lib\\v2\\FeatureLib.dll")
 
     init(repo)
-    stubs = sorted(f for f in os.listdir(os.path.join(repo, "Stubs")) if f.endswith(".dll"))
-    if stubs != ["FeatureLib.1.0.0.0.dll", "FeatureLib.2.0.0.0.dll"]:
+    # One folder per version, the original file name inside: what publicizers match by.
+    root = os.path.join(repo, "Stubs")
+    stubs = sorted(os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
+                   for d, _, files in os.walk(root) for f in files if f.endswith(".dll"))
+    if stubs != ["FeatureLib.1.0.0.0/FeatureLib.dll", "FeatureLib.2.0.0.0/FeatureLib.dll"]:
         raise Failure("expected one stub per version", "Stubs/: " + ", ".join(stubs))
 
     return ci_verify(repo, ci, [(os.path.join("A", "Consumer.csproj"), "netstandard2.1"),
@@ -524,6 +528,49 @@ def merged(work):
         raise Failure("the merged library was stubbed or untracked", ignored)
     return [l for l in out.splitlines() if l.startswith("OK:")][-1]
 
+PUBLICIZER_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>Consumer</AssemblyName>
+    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Krafs.Publicizer" Version="2.3.2" PrivateAssets="all" />
+    <Reference Include="FeatureLib" HintPath="{hint}" Private="false" />
+    <Publicize Include="FeatureLib" />
+  </ItemGroup>
+</Project>
+"""
+
+
+def publicizer(work):
+    """Krafs.Publicizer on a HintPath reference: in stub mode it publicizes the stub, which must keep the
+    private members read - and be found by its file name, versioned or not."""
+    base = os.path.join(work, "publicizer")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+
+    # Two consumers on two versions, so the stubs are versioned (FeatureLib.1.0.0.0.dll).
+    for tag in ("v1", "v2"):
+        build_lib(os.path.join(base, "featurelib-" + tag), "netstandard2.0", "7.3", 7, "modern",
+                  tag[1] + ".0.0.0", os.path.join(repo, "lib", tag))
+        consumer = os.path.join(repo, tag.upper())
+        os.makedirs(consumer)
+        with open(os.path.join(consumer, "Consumer.csproj"), "w", encoding="utf-8") as f:
+            f.write(PUBLICIZER_CONSUMER.format(hint="..\\lib\\" + tag + "\\FeatureLib.dll"))
+        with open(os.path.join(consumer, "Uses.cs"), "w", encoding="utf-8") as f:
+            f.write("public static class Uses { public static string Run() => "
+                    "new FeatureLib.Secretive().hidden + FeatureLib.Secretive.Whisper(); }\n")
+
+    init(repo)
+    with open(os.path.join(repo, "Stubs", "FeatureLib.1.0.0.0", "FeatureLib.api.txt"), encoding="utf-8") as f:
+        listing = f.read()
+    if "hidden" not in listing or "Whisper" not in listing or "Unused" in listing:
+        raise Failure("the stub does not keep exactly the private members read", listing)
+
+    return ci_verify(repo, ci, [(os.path.join("V1", "Consumer.csproj"), "net472"),
+                                (os.path.join("V2", "Consumer.csproj"), "net472")])
+
 
 # ----- steps -----
 
@@ -587,7 +634,8 @@ def main():
                                                                 ("copy-local", lambda: copy_local(work)),
                                                                 ("msbuild", lambda: msbuild(work)),
                                                                 ("nopia", lambda: nopia(work)),
-                                                                ("merged", lambda: merged(work))]
+                                                                ("merged", lambda: merged(work)),
+                                                                ("publicizer", lambda: publicizer(work))]
 
     failed = []
     for name, job in jobs:

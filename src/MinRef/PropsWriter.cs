@@ -32,7 +32,7 @@ namespace MinRef
         /// <summary>The target framework, when the project builds several: each may reference another version.</summary>
         public string Framework;
 
-        /// <summary>The stub's file name without extension; null when nothing in it is used, so no stub was written.</summary>
+        /// <summary>The stub's path relative to the stubs directory; null when nothing in it is used, so no stub was written.</summary>
         public string Stub;
 
         public bool Unused => Stub == null;
@@ -130,7 +130,7 @@ namespace MinRef
             return $"Condition=\"{condition}\"";
         }
 
-        private static string Stub(StubbedReference reference) => $"$(MSBuildThisFileDirectory){Escape(reference.Stub)}.dll";
+        private static string Stub(StubbedReference reference) => $"$(MSBuildThisFileDirectory){Escape(reference.Stub)}";
 
         private static string Escape(string text) => SecurityElement.Escape(text);
     }
