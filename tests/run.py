@@ -26,7 +26,9 @@ And "nopia": a COM interop reference with EmbedInteropTypes, which must never be
 And "publicizer": Krafs.Publicizer reading private members through versioned stubs. "vb" builds
 tests/VBConsumer (a .vbproj) against FeatureLib; "alias" an extern alias on a path reference.
 "strong-name" a full assembly name as Include, SpecificVersion on; "directory-props" and
-"directory-targets" the reference in a Directory.Build file instead of the project.
+"directory-targets" the reference in a Directory.Build file instead of the project ("-nested": in a
+file the Directory.Build.targets imports; "-outside": in a file outside the repository, which init must
+refuse).
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -651,10 +653,11 @@ def strong_name(work):
     return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
 
 
-def directory_build(work, file):
+def directory_build(work, file, nested=False):
     """The reference lives in a Directory.Build.props or .targets, not in the project: shared by every
-    project below it. .targets is imported after the project body - and after MinRef.props."""
-    name = "directory-" + file.split(".")[-1]
+    project below it. .targets is imported after the project body - and after MinRef.props. Nested: the
+    Directory.Build file only imports build/References.targets, which defines it."""
+    name = "directory-" + file.split(".")[-1] + ("-nested" if nested else "")
     base = os.path.join(work, name)
     shutil.rmtree(base, ignore_errors=True)
     repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
@@ -663,13 +666,43 @@ def directory_build(work, file):
     write_consumer(os.path.join(repo, "Consumer"), "netstandard2.0", "7.3", 7, "modern", "unused")
     replace_in(os.path.join(repo, "Consumer", "Consumer.csproj"),
                '    <Reference Include="FeatureLib" HintPath="unused" Private="false" />\n', "")
-    with open(os.path.join(repo, file), "w", encoding="utf-8") as f:
+    defining = os.path.join(repo, "build", "References.targets") if nested else os.path.join(repo, file)
+    os.makedirs(os.path.dirname(defining), exist_ok=True)
+    with open(defining, "w", encoding="utf-8") as f:
         f.write('<Project>\n  <ItemGroup>\n'
-                '    <Reference Include="FeatureLib" HintPath="$(MSBuildThisFileDirectory)lib\\FeatureLib.dll" Private="false" />\n'
+                '    <Reference Include="FeatureLib" HintPath="$(MSBuildThisFileDirectory)' + ("..\\" if nested else "") +
+                'lib\\FeatureLib.dll" Private="false" />\n'
                 '  </ItemGroup>\n</Project>\n')
+    if nested:
+        with open(os.path.join(repo, file), "w", encoding="utf-8") as f:
+            f.write('<Project>\n  <Import Project="build\\References.targets" />\n</Project>\n')
 
     init(repo)
     return ci_verify(repo, ci, [(os.path.join("Consumer", "Consumer.csproj"), "netstandard2.0")])
+
+
+def directory_targets_outside(work):
+    """The reference is defined in a Directory.Build.targets above the repository (one folder of several
+    repositories), so imported after the project body from outside it. init must not edit that file: it
+    has to fail - naming the real file - rather than verify a stub build that compiled against it. (A
+    file outside imported by an in-repo Directory.Build.targets works: the import goes after it there.)"""
+    base = os.path.join(work, "directory-targets-outside")
+    shutil.rmtree(base, ignore_errors=True)
+    repo = os.path.join(base, "repo")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    write_consumer(os.path.join(repo, "Consumer"), "netstandard2.0", "7.3", 7, "modern", "unused")
+    replace_in(os.path.join(repo, "Consumer", "Consumer.csproj"),
+               '    <Reference Include="FeatureLib" HintPath="unused" Private="false" />\n', "")
+    with open(os.path.join(base, "Directory.Build.targets"), "w", encoding="utf-8") as f:
+        f.write('<Project>\n  <ItemGroup>\n'
+                '    <Reference Include="FeatureLib" HintPath="$(MSBuildThisFileDirectory)repo\\lib\\FeatureLib.dll" Private="false" />\n'
+                '  </ItemGroup>\n</Project>\n')
+
+    code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
+    if code == 0 or "still references" not in out or "FeatureLib.dll" not in out:
+        raise Failure("init did not refuse a reference defined outside the repository", out)
+    return [l for l in out.splitlines() if "still references" in l][0].strip()[:100]
 
 
 def replace_in(path, old, new):
@@ -749,7 +782,9 @@ def main():
                                                                 ("alias", lambda: alias(work)),
                                                                 ("strong-name", lambda: strong_name(work)),
                                                                 ("directory-props", lambda: directory_build(work, "Directory.Build.props")),
-                                                                ("directory-targets", lambda: directory_build(work, "Directory.Build.targets"))]
+                                                                ("directory-targets", lambda: directory_build(work, "Directory.Build.targets")),
+                                                                ("directory-targets-nested", lambda: directory_build(work, "Directory.Build.targets", True)),
+                                                                ("directory-targets-outside", lambda: directory_targets_outside(work))]
 
     failed = []
     for name, job in jobs:

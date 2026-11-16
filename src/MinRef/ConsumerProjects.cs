@@ -283,6 +283,48 @@ namespace MinRef
                 .Distinct()
                 .ToList();
 
+        /// <summary>
+        /// The file to import MinRef.props at the end of, when one of <paramref name="identities"/> is defined
+        /// after the project body - Directory.Build.targets, or a file it imports - so an import in the
+        /// project ran before the reference existed. The deepest file in the repository that the definition
+        /// sits in; null when every one is defined in time (in the project, or a .props before it).
+        /// </summary>
+        public static string DefinedAfterBody(string root, string project, ISet<string> identities)
+        {
+            var document = PreprocessedProject(project);
+            if (document == null) return null;
+
+            // -pp marks each import with a comment: "<Import Project=...>", then the file's full path; the
+            // closing one "</Import>". The project's own elements sit outside every import.
+            var imports = new List<string>();
+            var definitions = new List<(string File, int Position)>();
+            var bodyEnd = -1;
+            var position = 0;
+            foreach (var node in document.Root.DescendantNodes())
+            {
+                position++;
+                if (node is XComment comment)
+                {
+                    var lines = comment.Value.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
+                    var marker = lines.FindIndex(l => l.StartsWith("<Import Project=") || l == "</Import>");
+                    if (marker < 0 || marker + 1 >= lines.Count) continue;
+                    if (lines[marker] == "</Import>") { if (imports.Count > 0) imports.RemoveAt(imports.Count - 1); }
+                    else imports.Add(lines[marker + 1]);
+                    continue;
+                }
+
+                if (!(node is XElement element)) continue;
+                if (imports.Count == 0) { bodyEnd = position; continue; }
+
+                if (element.Name.LocalName == "Reference" && identities.Contains((string)element.Attribute("Include") ?? "") &&
+                    !element.Ancestors().Any(a => a.Name.LocalName == "Target"))
+                    definitions.Add((imports.LastOrDefault(i => File.Exists(i) && RepositoryFiles.IsInside(i, root)), position));
+            }
+
+            // The last one after the body: imported at its file's end, MinRef.props follows every earlier one too.
+            return definitions.Where(d => d.Position > bodyEnd && d.File != null).Select(d => d.File).LastOrDefault();
+        }
+
         /// <summary>The project with every import inlined (`msbuild -pp`), read once per project.</summary>
         private static XDocument PreprocessedProject(string project)
         {

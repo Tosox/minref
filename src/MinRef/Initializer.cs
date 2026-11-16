@@ -137,27 +137,22 @@ namespace MinRef
                 var stray = RealReferencesInStubMode(consumer);
                 if (stray != null)
                     return Fail($"{consumer.Project} still references {stray} when building against the stubs: " +
-                                $"{Program.PropsFile} is imported before that reference is defined. Import it after.");
+                                $"{Program.PropsFile} is imported before that reference is defined, in a file imported after " +
+                                "the project and outside the repository (a Directory.Build.targets above it?). Move the " +
+                                $"reference into the repository, or import {Program.PropsFile} at the end of that file.");
             }
 
             return 0;
         }
 
         /// <summary>
-        /// Where the import goes: the project - or its Directory.Build.targets when that defines one of the
-        /// project's references. That file is imported after the project body, so MinRef.props imported
-        /// there ran before the reference existed, and its Update changed nothing.
+        /// Where the import goes: the project - or, when one of its references is defined after the project
+        /// body (Directory.Build.targets, or a file that imports), the end of that file. Imported in the
+        /// project, MinRef.props ran before the reference existed, and its Update changed nothing.
         /// </summary>
-        private static string ImportInto(string root, string project, IEnumerable<StubbedReference> references)
-        {
-            var targets = MSBuild.GetProperty(project, "DirectoryBuildTargetsPath");
-            if (string.IsNullOrEmpty(targets) || !File.Exists(targets) || !RepositoryFiles.IsInside(targets, root)) return project;
-
-            var identities = new HashSet<string>(references.Select(r => r.Identity), StringComparer.OrdinalIgnoreCase);
-            var defines = System.Xml.Linq.XDocument.Load(targets).Descendants()
-                .Any(e => e.Name.LocalName == "Reference" && identities.Contains((string)e.Attribute("Include") ?? ""));
-            return defines ? targets : project;
-        }
+        private static string ImportInto(string root, string project, IEnumerable<StubbedReference> references) =>
+            ConsumerProjects.DefinedAfterBody(root, project,
+                new HashSet<string>(references.Select(r => r.Identity), StringComparer.OrdinalIgnoreCase)) ?? project;
 
         /// <summary>A real file a stub-mode evaluation still references, or null.</summary>
         private static string RealReferencesInStubMode(Consumer consumer)
