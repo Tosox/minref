@@ -37,6 +37,7 @@ namespace MinRef
             failures += Compare("member references", expected.Members, actual.Members);
             failures += Compare("attributes", expected.Attributes, actual.Attributes);
             failures += CompareBodies(expected.Bodies, actual.Bodies);
+            if (expected.Baml.Count + actual.Baml.Count > 0) failures += Compare("xaml (baml)", expected.Baml, actual.Baml);
 
             if (failures > 0)
             {
@@ -107,6 +108,7 @@ namespace MinRef
             public SortedSet<string> Members = new SortedSet<string>(StringComparer.Ordinal);
             public SortedSet<string> Attributes = new SortedSet<string>(StringComparer.Ordinal);
             public SortedDictionary<string, string> Bodies = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            public SortedSet<string> Baml = new SortedSet<string>(StringComparer.Ordinal);
         }
 
         private static Snapshot Read(string path, HashSet<string> targets)
@@ -149,6 +151,10 @@ namespace MinRef
 
                 foreach (var method in module.GetTypes().SelectMany(t => t.Methods).Where(m => m.HasBody))
                     result.Bodies[method.FullName] = Body(method.Body);
+
+                // WPF markup compiled against the stubs: a property resolved elsewhere shows only here.
+                foreach (var (name, bytes) in MinRef.Baml.Streams(module))
+                    result.Baml.Add($"{name} {Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(bytes))}");
             }
 
             return result;

@@ -61,8 +61,10 @@ From then on, nothing changes in how you work:
 
 `regenerate` re-reads the projects each time, so a reference you add later is picked up without
 rerunning `init`, and a `$(GameDir)` that differs between machines never ends up baked in.
-Assemblies the target framework provides (`mscorlib`, `System.*`, `Microsoft.*`) and NuGet
-`packages` folders are never stubbed.
+Assemblies the target framework provides and NuGet `packages` folders are never stubbed. The
+framework's are recognised by the keys .NET signs them with (Unity's and Mono's copies of `mscorlib`
+and `System.*` carry the same), not by name, so a vendor's `Microsoft.Office.Interop.Excel.dll` or
+`Microsoft.Web.WebView2.Core.dll` is stubbed like any other. `--target` stubs one regardless.
 
 `init` takes `--out` for a different stubs directory, `--project <csproj>` (repeatable) to switch
 only some projects - for instance when another one cannot build on this machine - and the
@@ -178,6 +180,11 @@ assemblies; put them in a file and rerun `init --keep <file>`.
 
 Mixed-mode (C++/CLI) assemblies such as the Revit API are trimmed like any other: their native code
 is never kept, so the stub is plain IL.
+
+WPF markup is read too. XAML compiles to BAML, a resource inside your assembly, so a control you
+use only in markup - `<fancy:Gauge Value="42" />`, a style's `TargetType`, an attached property -
+leaves nothing in the IL. MinRef reads the BAML for the types and members it names, and `verify`
+compares it as well.
 
 ## Verify
 

@@ -1,0 +1,14 @@
+<Window x:Class="Probe.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:fancy="clr-namespace:Fancy.Controls;assembly=Fancy.Controls"
+        Title="XAML only">
+    <Window.Resources>
+        <!-- Badge appears only as a type name. -->
+        <Style TargetType="{x:Type fancy:Badge}" />
+    </Window.Resources>
+    <StackPanel>
+        <!-- An element, a dependency property, a plain property and an attached one - none in the IL. -->
+        <fancy:Gauge Value="42" Unit="km/h" fancy:Dock.Edge="Top" />
+    </StackPanel>
+</Window>

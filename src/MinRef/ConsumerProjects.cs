@@ -37,7 +37,7 @@ namespace MinRef
         public static List<Consumer> Discover(IEnumerable<string> projects, string stubs, ICollection<string> targets)
         {
             var root = RepositoryFiles.RepositoryRoot(stubs);
-            var consumers = projects.SelectMany(p => Evaluate(root, stubs, p)).ToList();
+            var consumers = projects.SelectMany(p => Evaluate(root, stubs, p, targets)).ToList();
 
             if (targets.Count > 0)
                 foreach (var consumer in consumers)
@@ -73,7 +73,7 @@ namespace MinRef
 
         // ----- evaluation -----
 
-        private static IEnumerable<Consumer> Evaluate(string root, string stubs, string project)
+        private static IEnumerable<Consumer> Evaluate(string root, string stubs, string project, ICollection<string> targets)
         {
             var outer = Query(project, null);
 
@@ -81,11 +81,11 @@ namespace MinRef
             if (MSBuild.Property(outer, "TargetFramework").Length == 0 && frameworks.Length > 0)
             {
                 foreach (var each in frameworks.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                    yield return ToConsumer(root, stubs, project, each, true, Query(project, each));
+                    yield return ToConsumer(root, stubs, project, each, true, Query(project, each), targets);
                 yield break;
             }
 
-            yield return ToConsumer(root, stubs, project, Framework(outer), false, outer);
+            yield return ToConsumer(root, stubs, project, Framework(outer), false, outer, targets);
         }
 
         private static JsonElement Query(string project, string framework)
@@ -116,7 +116,8 @@ namespace MinRef
             return version.Length > 0 ? "net" + version.TrimStart('v', 'V').Replace(".", "") : "";
         }
 
-        private static Consumer ToConsumer(string root, string stubs, string project, string framework, bool multi, JsonElement json)
+        private static Consumer ToConsumer(string root, string stubs, string project, string framework, bool multi, JsonElement json,
+                                           ICollection<string> targets)
         {
             var consumer = new Consumer
             {
@@ -141,7 +142,7 @@ namespace MinRef
                 AssemblyNameReference assembly;
                 try { using (var a = AssemblyDefinition.ReadAssembly(file)) assembly = AssemblyNameReference.Parse(a.Name.FullName); }
                 catch (BadImageFormatException) { continue; }
-                if (IsFramework(assembly.Name)) continue;
+                if (IsFramework(assembly) && !targets.Contains(assembly.Name)) continue;
 
                 consumer.References.Add(new StubbedReference
                 {
@@ -244,13 +245,20 @@ namespace MinRef
 
         /// <summary>
         /// The base class library a target framework already provides; stubbing it would shadow the real
-        /// one. shortcut: name-based, so a third-party assembly named System.* is never stubbed; pass
-        /// --target if one ever needs to be.
+        /// one. Told apart by the key it is signed with, not by its name: Microsoft.Office.Interop.Excel and
+        /// Microsoft.Web.WebView2 are Microsoft's but no framework's, and a Microsoft.* rule left them
+        /// committed in ExcelGPT without a word. Unity's and Mono's mscorlib and System.* carry the same
+        /// keys as .NET's. --target names one to stub anyway.
         /// </summary>
-        private static bool IsFramework(string assembly) =>
-            assembly == "mscorlib" || assembly == "netstandard" || assembly == "System" ||
-            assembly.StartsWith("System.", StringComparison.Ordinal) ||
-            assembly.StartsWith("Microsoft.", StringComparison.Ordinal);
+        private static bool IsFramework(AssemblyNameReference assembly) =>
+            assembly.Name == "mscorlib" || assembly.Name == "netstandard" ||
+            FrameworkKeys.Contains(string.Concat((assembly.PublicKeyToken ?? new byte[0]).Select(b => b.ToString("x2"))));
+
+        /// <summary>ECMA (mscorlib, System), Microsoft (framework), WPF and ASP.NET, netstandard, CoreLib.</summary>
+        private static readonly HashSet<string> FrameworkKeys = new HashSet<string>
+        {
+            "b77a5c561934e089", "b03f5f7f11d50a3a", "31bf3856ad364e35", "cc7b13ffcd2ddd51", "7cec85d7bea7798e",
+        };
 
         /// <summary>packages.config-style HintPaths point into a restored packages folder, which CI restores too.</summary>
         private static bool IsPackageCache(string file) =>

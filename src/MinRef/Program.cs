@@ -153,7 +153,12 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
             // What the consumers need.
             var collector = new SurfaceCollector(options, targets, resolver.Assemblies);
             var surface = collector.Collect(new ReaderParameters { AssemblyResolver = resolver });
-            if (surface.Types.Count == 0) return Fail("the given assemblies use nothing from the target assemblies");
+            if (surface.Types.Count == 0)
+            {
+                // Not a usage error: the usage text after it buried the message.
+                Console.Error.WriteLine("error: the given assemblies use nothing from the target assemblies");
+                return 2;
+            }
 
             Console.WriteLine($"{surface.Types.Count} types, {surface.Members.Count} members kept");
 

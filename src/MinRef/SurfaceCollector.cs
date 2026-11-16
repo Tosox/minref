@@ -49,6 +49,7 @@ namespace MinRef
                     CollectInheritance(module);
                     CollectReferences(module);
                     CollectConstrainedArguments(module);
+                    CollectXamlUses(module);
                     CollectNamedAttributeArguments(module);
 
                     if (_options.ScanNameof) CollectNameofTargets(module);
@@ -133,6 +134,31 @@ namespace MinRef
                             case TypeReference named: CheckConstraints(named); break;
                         }
                     }
+                }
+            }
+        }
+
+        /// <summary>
+        /// What WPF markup uses, read from the compiled BAML (see Baml): it is not in the IL. A type named
+        /// there keeps its parameterless constructor - XAML creates its elements - and each member named on
+        /// it keeps, through the base chain: the property or event itself, an attached property's Get/Set,
+        /// and the XProperty / XEvent fields behind them.
+        /// </summary>
+        private void CollectXamlUses(ModuleDefinition module)
+        {
+            foreach (var use in Baml.Uses(module))
+            {
+                var name = use.Key.Replace('+', '/');
+                foreach (var type in TargetAssemblies().Select(a => a.MainModule.GetType(name)).Where(t => t != null))
+                {
+                    AddType(type);
+                    foreach (var constructor in type.Methods.Where(m => m.IsConstructor && !m.IsStatic && !m.HasParameters))
+                        AddMember(constructor);
+
+                    foreach (var owner in new[] { type }.Concat(BaseChain(type)))
+                        foreach (var member in use.Value)
+                            foreach (var candidate in new[] { member, "Get" + member, "Set" + member, member + "Property", member + "Event" })
+                                AddNamedMembers(owner, candidate);
                 }
             }
         }

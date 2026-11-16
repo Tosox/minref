@@ -14,7 +14,9 @@ Plus "two-versions": one repository whose two consumers build against two versio
 (a project per SDK release, as CAD plugins do). Each must get its own version's stub. And
 "keep-suggestion": a consumer using an enum only as a number, which no channel can see - init must
 fail naming the --keep line, and pass once it is given. And "fsharp": tests/FSharpConsumer, an F#
-project using the library.
+project using the library. And "vendor-named": the library built as Microsoft.FeatureLib - a vendor's
+assembly no framework provides, like Office interop or WebView2 - must be stubbed all the same. And
+"xaml": a WPF app using a control library only from XAML, which leaves its uses in BAML, not IL.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -78,6 +80,36 @@ FSHARP = """<Project Sdk="Microsoft.NET.Sdk">
   </ItemGroup>
 </Project>
 """
+
+# EnableWindowsTargeting: WPF builds on Linux too (CI runs there).
+XAML_LIB = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>Fancy.Controls</AssemblyName>
+  </PropertyGroup>
+</Project>
+"""
+
+XAML_APP = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>Consumer</AssemblyName>
+    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Fancy.Controls" HintPath="..\\lib\\Fancy.Controls.dll" Private="false" />
+  </ItemGroup>
+</Project>
+"""
+
+
+class Skip(Exception):
+    """The environment cannot run the scenario at all - before MinRef is involved."""
 
 
 def run(cmd, cwd=None, check=True):
@@ -171,9 +203,59 @@ def fsharp(work):
     return ci_verify(repo, ci, [("FSharpConsumer.fsproj", "net8.0")])
 
 
+def vendor_named(work):
+    """Microsoft.FeatureLib is unsigned: the framework is told apart by signing key, not by name."""
+    base = os.path.join(work, "vendor-named")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"),
+              assembly="Microsoft.FeatureLib")
+    write_consumer(repo, "netstandard2.0", "7.3", 7, "modern", "lib\\Microsoft.FeatureLib.dll")
+    project = os.path.join(repo, "Consumer.csproj")
+    with open(project, encoding="utf-8") as f:
+        text = f.read()
+    with open(project, "w", encoding="utf-8") as f:
+        f.write(text.replace('Include="FeatureLib"', 'Include="Microsoft.FeatureLib"'))
+
+    init(repo)
+    return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
+
+
+def xaml(work):
+    """Gauge, its properties, an attached property and a style's TargetType: used only in BAML."""
+    base = os.path.join(work, "xaml")
+    shutil.rmtree(base, ignore_errors=True)
+    lib_src, repo, ci = (os.path.join(base, x) for x in ("controls", "repo", "ci"))
+
+    shutil.copytree(os.path.join(TESTS, "Xaml", "Controls"), lib_src)
+    with open(os.path.join(lib_src, "Controls.csproj"), "w", encoding="utf-8") as f:
+        f.write(XAML_LIB)
+    shutil.copytree(os.path.join(TESTS, "Xaml", "App"), os.path.join(repo, "App"))
+    with open(os.path.join(repo, "App", "Consumer.csproj"), "w", encoding="utf-8") as f:
+        f.write(XAML_APP)
+
+    # Before MinRef: can this machine build WPF at all?
+    try:
+        run(["dotnet", "build", os.path.join(lib_src, "Controls.csproj"), "-c", "Release", "-nologo", "-v", "q",
+             "-o", os.path.join(repo, "lib")])
+        run(["dotnet", "build", os.path.join(repo, "App", "Consumer.csproj"), "-c", "Release", "-nologo", "-v", "q"])
+    except Failure as failure:
+        raise Skip("this machine cannot build WPF: " + failure.output.strip().splitlines()[-1])
+    shutil.rmtree(os.path.join(repo, "App", "bin")); shutil.rmtree(os.path.join(repo, "App", "obj"))
+
+    init(repo)
+    with open(os.path.join(repo, "Stubs", "Fancy.Controls.api.txt"), encoding="utf-8") as f:
+        listing = f.read()
+    if "Fancy.Controls.Unused" in listing or "NeverSet" in listing:
+        raise Failure("kept what the XAML does not use", listing)
+
+    return ci_verify(repo, ci, [(os.path.join("App", "Consumer.csproj"), "net8.0-windows")])
+
+
 # ----- steps -----
 
-def build_lib(source, tfm, lang, level, runtime, version, output):
+def build_lib(source, tfm, lang, level, runtime, version, output, assembly="FeatureLib"):
     shutil.copytree(os.path.join(TESTS, "FeatureLib"), source, ignore=shutil.ignore_patterns("bin", "obj"))
     project = os.path.join(source, "FeatureLib.csproj")
     with open(project, encoding="utf-8") as f:
@@ -182,7 +264,8 @@ def build_lib(source, tfm, lang, level, runtime, version, output):
     text = text.replace("<TargetFramework>netstandard2.0</TargetFramework>", f"<TargetFramework>{tfm}</TargetFramework>")
     text = text.replace("<FeatureLevel>7</FeatureLevel>", f"<FeatureLevel>{level}</FeatureLevel><LangVersion>{lang}</LangVersion>")
     text = text.replace("<Runtime>modern</Runtime>", f"<Runtime>{runtime}</Runtime>")
-    text = text.replace("<AssemblyVersion>1.2.3.4</AssemblyVersion>", f"<AssemblyVersion>{version}</AssemblyVersion>")
+    text = text.replace("<AssemblyVersion>1.2.3.4</AssemblyVersion>",
+                        f"<AssemblyVersion>{version}</AssemblyVersion><AssemblyName>{assembly}</AssemblyName>")
     with open(project, "w", encoding="utf-8") as f:
         f.write(text)
     run(["dotnet", "build", project, "-c", "Release", "-nologo", "-v", "q", "-o", output])
@@ -225,7 +308,9 @@ def main():
 
     jobs = [(e[0], lambda e=e: entry(work, *e)) for e in ENTRIES] + [("two-versions", lambda: two_versions(work)),
                                                                 ("keep-suggestion", lambda: keep_suggestion(work)),
-                                                                ("fsharp", lambda: fsharp(work))]
+                                                                ("fsharp", lambda: fsharp(work)),
+                                                                ("vendor-named", lambda: vendor_named(work)),
+                                                                ("xaml", lambda: xaml(work))]
 
     failed = []
     for name, job in jobs:
@@ -233,6 +318,8 @@ def main():
             continue
         try:
             print(f"PASS {name}: {job()}", flush=True)
+        except Skip as skip:
+            print(f"SKIP {name}: {skip}", flush=True)
         except Failure as failure:
             failed.append(name)
             print(f"FAIL {name}: {failure}", flush=True)
