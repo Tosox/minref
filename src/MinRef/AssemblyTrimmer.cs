@@ -62,6 +62,7 @@ namespace MinRef
         {
             var sb = new StringBuilder();
             sb.AppendLine($"// {assembly.Name.Name} {assembly.Name.Version} - what MinRef kept for the consumers. Generated; do not edit.");
+            sb.AppendLine($"// Not under MinRef's GPL (its LICENSE-EXCEPTION.txt); what is kept of {assembly.Name.Name} stays under its owner's terms.");
 
             foreach (var type in assembly.MainModule.GetTypes().Where(t => t.Name != "<Module>").OrderBy(t => t.FullName, System.StringComparer.Ordinal))
             {

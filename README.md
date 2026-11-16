@@ -222,4 +222,12 @@ makes no claim about what you may redistribute.
 
 ## Licence
 
-MIT.
+MinRef is licensed under the [GNU GPL v3](LICENSE) or later, with an
+[additional permission for its output](LICENSE-EXCEPTION.txt). Changes to MinRef itself stay open
+source; what it generates for you - `MinRef.props`, `minref.args`, the trimmed assemblies and their
+listings - you may use and distribute under any terms, and using MinRef never puts your project
+under the GPL.
+
+That permission is MinRef's to give for MinRef's part only. A trimmed assembly also carries names,
+signatures and constants of the assembly it was made from, which stay subject to their owner's terms
+(see [What you give up](#what-you-give-up)).

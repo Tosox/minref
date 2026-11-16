@@ -20,7 +20,8 @@
     <Authors>Tosox</Authors>
     <Description>Generate minimal, compilable reference assemblies for exactly the API surface your project uses from a binary dependency.</Description>
     <PackageTags>dotnet-tool;reference-assembly;stubs;cecil;il;modding</PackageTags>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <!-- Plus LICENSE-EXCEPTION.txt (packed below), which SPDX cannot express: it only adds permissions. -->
+    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryType>git</RepositoryType>
     <PackageProjectUrl>https://github.com/Tosox/minref</PackageProjectUrl>
@@ -33,6 +34,8 @@
 
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE-EXCEPTION.txt" Pack="true" PackagePath="/" />
   </ItemGroup>
 
 </Project>

@@ -1,0 +1,34 @@
+MinRef Output Exception
+Additional permission under GNU GPL version 3 section 7
+
+Copyright (c) 2026 Tosox
+
+MinRef is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version (see LICENSE). As an additional permission under section 7 of that
+license, the copyright holder grants you the following.
+
+1. Output. "Output" means the files MinRef writes when it runs, among them
+   MinRef.props, minref.args, trimmed reference assemblies and their .api.txt
+   listings.
+
+2. Permission. Output is not covered by the GNU General Public License, even
+   where it contains material copied from MinRef itself, such as the text of
+   MinRef.props. You may use, modify and distribute Output under terms of your
+   choice. Building, linking or distributing your own work together with
+   Output, or with the help of MinRef, does not subject your work to the GNU
+   General Public License.
+
+3. Scope. This permission covers Output only. MinRef itself, and any modified
+   version of it, remain under the GNU General Public License.
+
+4. Third-party material. This permission grants no rights in the material
+   Output is derived from. A trimmed reference assembly keeps names,
+   signatures, constants and other metadata of the assembly it was made from;
+   that material remains subject to its owner's terms, and whoever distributes
+   Output is responsible for being permitted to.
+
+If you modify MinRef, you may extend this exception to your version, but you
+are not obliged to do so. If you do not wish to, delete this exception
+statement from your version.
