@@ -4,9 +4,8 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
     <RollForward>LatestMajor</RollForward>
-    <Nullable>disable</Nullable>
-    <ImplicitUsings>disable</ImplicitUsings>
-    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>MinRef</RootNamespace>
     <AssemblyName>minref</AssemblyName>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
@@ -20,7 +19,7 @@
     <Authors>Tosox</Authors>
     <Description>Generate minimal, compilable reference assemblies for exactly the API surface your project uses from a binary dependency.</Description>
     <PackageTags>dotnet-tool;reference-assembly;stubs;cecil;il;modding</PackageTags>
-    <!-- Plus LICENSE-EXCEPTION.txt (packed below), which SPDX cannot express: it only adds permissions. -->
+    <!-- Plus LICENSE-EXCEPTION (packed below), which SPDX cannot express: it only adds permissions. -->
     <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryType>git</RepositoryType>
@@ -35,7 +34,7 @@
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE" Pack="true" PackagePath="/" />
-    <None Include="../../LICENSE-EXCEPTION.txt" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE-EXCEPTION" Pack="true" PackagePath="/" />
   </ItemGroup>
 
 </Project>

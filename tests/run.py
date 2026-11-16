@@ -10,28 +10,28 @@ For each (target framework, C# version) entry below:
      verifies the two (references, attributes and every method body),
   4. rebuild a copy with lib/ gone, as CI would, and verify that against the real build too.
 
-Plus "two-versions": one repository whose two consumers build against two versions of FeatureLib
-(a project per SDK release, as CAD plugins do). Each must get its own version's stub. And
-"keep-suggestion": a consumer using an enum only as a number, which no channel can see - init must
-fail naming the --keep line, and pass once it is given. And "fsharp": tests/FSharpConsumer, an F#
-project using the library. And "vendor-named": the library built as Microsoft.FeatureLib - a vendor's
-assembly no framework provides, like Office interop or WebView2 - must be stubbed all the same. And
-"xaml": a WPF app using a control library only from XAML, which leaves its uses in BAML, not IL. And
-"facade": a library naming a type through a facade's forwarder (Unity's UnityEngine.dll), plus a
-referenced DLL the consumer also embeds, which must stay committed. And "copy-local": a reference
-the release ships by copy - init must warn, and --exclude must keep it real and committed. And
-"msbuild": the net472 entry through Visual Studio's MSBuild.exe (init --msbuild vs); SKIP without it.
-And "nopia": a COM interop reference with EmbedInteropTypes, which must never be stubbed. And
-"merged": a library merged into the output (as ILRepack does), which must stay real and committed.
-And "publicizer": Krafs.Publicizer reading private members through versioned stubs. "vb" builds
-tests/VBConsumer (a .vbproj) against FeatureLib; "alias" an extern alias on a path reference.
-"strong-name" a full assembly name as Include, SpecificVersion on; "directory-props" and
-"directory-targets" the reference in a Directory.Build file instead of the project ("-nested": in a
-file the Directory.Build.targets imports; "-outside": in a file outside the repository, which init must
-refuse). "library": a library compiled against FeatureLib but not stubbed (a NuGet package), whose
-overload makes the compiler load a FeatureLib type the consumer never names.
-"submodule": a project in a git submodule using the parent's FeatureLib - left alone, with a warning.
-"dirty": the build stamps git's dirty state, which init's own edits change.
+Further scenarios, each described at its function:
+
+  two-versions               two consumers on two versions of FeatureLib; each gets its own stub
+  keep-suggestion            an enum used only as a number; init names the --keep line
+  fsharp, vb                 F# and VB consumers
+  vendor-named               a Microsoft.* assembly no framework provides is stubbed all the same
+  xaml                       a control library used only from WPF markup
+  facade                     a type named through a forwarder, and a referenced DLL that also ships
+  copy-local                 a reference the release ships by copy; init warns, --exclude keeps it
+  msbuild                    net472 through Visual Studio's MSBuild.exe; SKIP without one
+  nopia                      a COM interop reference with EmbedInteropTypes is never stubbed
+  merged                     a library merged into the output stays real and committed
+  publicizer                 Krafs.Publicizer reading private members through versioned stubs
+  alias                      an extern alias on a path reference
+  strong-name                a full assembly name as Include, SpecificVersion on
+  directory-props            the reference in Directory.Build.props
+  directory-targets          ... in Directory.Build.targets
+  directory-targets-nested   ... in a file Directory.Build.targets imports
+  directory-targets-outside  ... in a file outside the repository, which init must refuse
+  library                    an unstubbed library whose overload names a type the consumer never does
+  submodule                  a project in a git submodule is left alone, with a warning
+  dirty                      the build stamps git's dirty state, which init's own edits change
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -172,12 +172,10 @@ class Failure(Exception):
 
 
 def entry(work, name, tfm, lang, level, runtime, init_args=()):
-    base = os.path.join(work, name)
-    shutil.rmtree(base, ignore_errors=True)
-    lib_src, repo, ci = (os.path.join(base, x) for x in ("featurelib", "repo", "ci"))
+    base, repo, ci = scenario(work, name)
 
     # 1. the dependency, built in its own copy so no two entries share obj/
-    build_lib(lib_src, tfm, lang, level, runtime, "1.2.3.4", os.path.join(repo, "lib"))
+    build_lib(os.path.join(base, "featurelib"), tfm, lang, level, runtime, "1.2.3.4", os.path.join(repo, "lib"))
 
     # 2. the consumer repository
     write_consumer(repo, tfm, lang, level, runtime, "lib\\FeatureLib.dll")
@@ -191,9 +189,7 @@ def entry(work, name, tfm, lang, level, runtime, init_args=()):
 
 def two_versions(work):
     """Consumer A builds against FeatureLib 1.0 (C# 7.3 features), B against 2.0 (C# 8 ones as well)."""
-    base = os.path.join(work, "two-versions")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "two-versions")
 
     for tag, level in (("v1", 7), ("v2", 8)):
         build_lib(os.path.join(base, "featurelib-" + tag), "netstandard2.1", "8.0", level, "modern",
@@ -215,22 +211,18 @@ def two_versions(work):
 
 def keep_suggestion(work):
     """(int)InlinedOnly.Two compiles to 2 alone: init must fail, name the --keep line, and pass with it."""
-    base = os.path.join(work, "keep-suggestion")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "keep-suggestion")
 
     build_lib(os.path.join(base, "featurelib"), "net8.0", "12.0", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
     write_consumer(repo, "net8.0", "12.0", 7, "modern", "lib\\FeatureLib.dll")
-    with open(os.path.join(repo, "InlinedOnly.cs"), "w", encoding="utf-8") as f:
-        f.write("static class UsesInlinedOnly { static int Value() => (int)FeatureLib.InlinedOnly.Two; }\n")
+    write(os.path.join(repo, "InlinedOnly.cs"), "static class UsesInlinedOnly { static int Value() => (int)FeatureLib.InlinedOnly.Two; }\n")
 
     code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
     if code == 0 or "         FeatureLib.InlinedOnly\n" not in out.replace("\r\n", "\n"):
         raise Failure("init did not name the --keep line", out)
 
     # The advice, followed literally.
-    with open(os.path.join(repo, "minref.keep"), "w", encoding="utf-8") as f:
-        f.write("FeatureLib.InlinedOnly\n")
+    write(os.path.join(repo, "minref.keep"), "FeatureLib.InlinedOnly\n")
     init(repo, "--keep", "minref.keep")
 
     return ci_verify(repo, ci, [("Consumer.csproj", "net8.0")])
@@ -238,14 +230,11 @@ def keep_suggestion(work):
 
 def fsharp(work):
     """An F# consumer: init finds .fsproj, and F# compiles the same against the stub."""
-    base = os.path.join(work, "fsharp")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "fsharp")
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
     shutil.copytree(os.path.join(TESTS, "FSharpConsumer"), repo, dirs_exist_ok=True, ignore=shutil.ignore_patterns("bin", "obj"))
-    with open(os.path.join(repo, "FSharpConsumer.fsproj"), "w", encoding="utf-8") as f:
-        f.write(FSHARP)
+    write(os.path.join(repo, "FSharpConsumer.fsproj"), FSHARP)
 
     init(repo)
     return ci_verify(repo, ci, [("FSharpConsumer.fsproj", "net8.0")])
@@ -253,18 +242,14 @@ def fsharp(work):
 
 def vendor_named(work):
     """Microsoft.FeatureLib is unsigned: the framework is told apart by signing key, not by name."""
-    base = os.path.join(work, "vendor-named")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "vendor-named")
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"),
               assembly="Microsoft.FeatureLib")
     write_consumer(repo, "netstandard2.0", "7.3", 7, "modern", "lib\\Microsoft.FeatureLib.dll")
     project = os.path.join(repo, "Consumer.csproj")
-    with open(project, encoding="utf-8") as f:
-        text = f.read()
-    with open(project, "w", encoding="utf-8") as f:
-        f.write(text.replace('Include="FeatureLib"', 'Include="Microsoft.FeatureLib"'))
+    text = read(project)
+    write(project, text.replace('Include="FeatureLib"', 'Include="Microsoft.FeatureLib"'))
 
     init(repo)
     return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
@@ -272,16 +257,13 @@ def vendor_named(work):
 
 def xaml(work):
     """Gauge, its properties, an attached property and a style's TargetType: used only in BAML."""
-    base = os.path.join(work, "xaml")
-    shutil.rmtree(base, ignore_errors=True)
-    lib_src, repo, ci = (os.path.join(base, x) for x in ("controls", "repo", "ci"))
+    base, repo, ci = scenario(work, "xaml")
+    lib_src = os.path.join(base, "controls")
 
     shutil.copytree(os.path.join(TESTS, "Xaml", "Controls"), lib_src)
-    with open(os.path.join(lib_src, "Controls.csproj"), "w", encoding="utf-8") as f:
-        f.write(XAML_LIB)
+    write(os.path.join(lib_src, "Controls.csproj"), XAML_LIB)
     shutil.copytree(os.path.join(TESTS, "Xaml", "App"), os.path.join(repo, "App"))
-    with open(os.path.join(repo, "App", "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write(XAML_APP)
+    write(os.path.join(repo, "App", "Consumer.csproj"), XAML_APP)
 
     # Before MinRef: can this machine build WPF at all?
     try:
@@ -293,8 +275,7 @@ def xaml(work):
     shutil.rmtree(os.path.join(repo, "App", "bin")); shutil.rmtree(os.path.join(repo, "App", "obj"))
 
     init(repo)
-    with open(os.path.join(repo, "Stubs", "Fancy.Controls.api.txt"), encoding="utf-8") as f:
-        listing = f.read()
+    listing = read(os.path.join(repo, "Stubs", "Fancy.Controls.api.txt"))
     if "Fancy.Controls.Unused" in listing or "NeverSet" in listing:
         raise Failure("kept what the XAML does not use", listing)
 
@@ -332,17 +313,14 @@ FACADE_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
 def facade(work):
     """Unity's history in miniature. Tween was built when Engine still defined Component; Engine is now a
     facade forwarding it to Engine.Core. Kill(this [Engine]Component) compiles only through the facade."""
-    base = os.path.join(work, "facade")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci, lib = os.path.join(base, "repo"), os.path.join(base, "ci"), os.path.join(base, "repo", "lib")
+    base, repo, ci = scenario(work, "facade")
+    lib = os.path.join(repo, "lib")
 
     def library(name, source, references=""):
         directory = os.path.join(base, name)
         os.makedirs(directory, exist_ok=True)
-        with open(os.path.join(directory, name + ".csproj"), "w", encoding="utf-8") as f:
-            f.write(FACADE_LIB.format(name=name.split("-")[0], references=references))
-        with open(os.path.join(directory, "Source.cs"), "w", encoding="utf-8") as f:
-            f.write(source)
+        write(os.path.join(directory, name + ".csproj"), FACADE_LIB.format(name=name.split("-")[0], references=references))
+        write(os.path.join(directory, "Source.cs"), source)
         out = os.path.join(base, name, "out")
         run(["dotnet", "build", os.path.join(directory, name + ".csproj"), "-c", "Release", "-nologo", "-v", "q", "-o", out])
         return os.path.join(out, name.split("-")[0] + ".dll")
@@ -358,18 +336,15 @@ def facade(work):
     os.makedirs(lib)
     for dll in (facade_dll, core, tween):
         shutil.copy(dll, lib)
-    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write(FACADE_CONSUMER)
-    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
-        f.write("using Tween;\npublic static class Uses { public static void Run() => new Engine.Component().Kill(); }\n")
+    write(os.path.join(repo, "Consumer.csproj"), FACADE_CONSUMER)
+    write(os.path.join(repo, "Uses.cs"), "using Tween;\npublic static class Uses { public static void Run() => new Engine.Component().Kill(); }\n")
 
     code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
     if code != 0:
         raise Failure("init failed", out)
     if not os.path.exists(os.path.join(repo, "Stubs", "Engine.dll")):
         raise Failure("the facade got no stub", out)
-    with open(os.path.join(repo, ".gitignore"), encoding="utf-8") as f:
-        ignored = f.read()
+    ignored = read(os.path.join(repo, ".gitignore"))
     if "Tween" in ignored or "/lib/\n" in ignored or "Tween.dll" in out.split("These stay committed")[0].split("git rm")[-1]:
         raise Failure("a shipped file was untracked", ignored + out)
 
@@ -402,23 +377,18 @@ COPY_LOCAL_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
 
 def copy_local(work):
     """A reference the real build copies into its output: init warns, --exclude keeps it real and committed."""
-    base = os.path.join(work, "copy-local")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci, lib = os.path.join(base, "repo"), os.path.join(base, "ci"), os.path.join(base, "repo", "lib")
+    base, repo, ci = scenario(work, "copy-local")
+    lib = os.path.join(repo, "lib")
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", lib)
     bundled = os.path.join(base, "bundled")
     os.makedirs(bundled)
-    with open(os.path.join(bundled, "Bundled.csproj"), "w", encoding="utf-8") as f:
-        f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup></Project>\n')
-    with open(os.path.join(bundled, "Json.cs"), "w", encoding="utf-8") as f:
-        f.write("namespace Bundled { public static class Json { public static string Write(object o) => \"{}\"; } }\n")
+    write(os.path.join(bundled, "Bundled.csproj"), '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup></Project>\n')
+    write(os.path.join(bundled, "Json.cs"), "namespace Bundled { public static class Json { public static string Write(object o) => \"{}\"; } }\n")
     run(["dotnet", "build", os.path.join(bundled, "Bundled.csproj"), "-c", "Release", "-nologo", "-v", "q", "-o", lib])
 
-    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write(COPY_LOCAL_CONSUMER)
-    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
-        f.write("public static class Uses { public static string Run() => Bundled.Json.Write(new FeatureLib.Derived()); }\n")
+    write(os.path.join(repo, "Consumer.csproj"), COPY_LOCAL_CONSUMER)
+    write(os.path.join(repo, "Uses.cs"), "public static class Uses { public static string Run() => Bundled.Json.Write(new FeatureLib.Derived()); }\n")
 
     # 1. The warning names the copied one only.
     code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
@@ -428,8 +398,7 @@ def copy_local(work):
 
     # 2. --exclude: no stub, out of the .gitignore block again, still real in the build.
     code, out = run(["dotnet", MINREF, "init", "--exclude", "Bundled"], cwd=repo, check=False)
-    with open(os.path.join(repo, ".gitignore"), encoding="utf-8") as f:
-        ignored = f.read()
+    ignored = read(os.path.join(repo, ".gitignore"))
     if code != 0 or "Bundled" in ignored or os.path.exists(os.path.join(repo, "Stubs", "Bundled.dll")):
         raise Failure("--exclude did not keep Bundled real and committed", ignored + out)
 
@@ -480,31 +449,24 @@ namespace FakeOffice
 
 def nopia(work):
     """Office-style interop with EmbedInteropTypes: never stubbed, so it stays committed and embeds whole."""
-    base = os.path.join(work, "nopia")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "nopia")
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
     interop = os.path.join(base, "interop")
     os.makedirs(interop)
-    with open(os.path.join(interop, "FakeOffice.csproj"), "w", encoding="utf-8") as f:
-        f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net472</TargetFramework></PropertyGroup></Project>\n')
-    with open(os.path.join(interop, "Interop.cs"), "w", encoding="utf-8") as f:
-        f.write(NOPIA_INTEROP)
+    write(os.path.join(interop, "FakeOffice.csproj"), '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net472</TargetFramework></PropertyGroup></Project>\n')
+    write(os.path.join(interop, "Interop.cs"), NOPIA_INTEROP)
     run(["dotnet", "build", os.path.join(interop, "FakeOffice.csproj"), "-c", "Release", "-nologo", "-v", "q",
          "-o", os.path.join(repo, "interop")])
 
-    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write(NOPIA_CONSUMER)
-    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
-        f.write("public static class Uses { public static int Run(object o) => ((FakeOffice.IWorkbook)o).Second() + new FeatureLib.Derived().Value; }\n")
+    write(os.path.join(repo, "Consumer.csproj"), NOPIA_CONSUMER)
+    write(os.path.join(repo, "Uses.cs"), "public static class Uses { public static int Run(object o) => ((FakeOffice.IWorkbook)o).Second() + new FeatureLib.Derived().Value; }\n")
 
     init(repo)
     if os.path.exists(os.path.join(repo, "Stubs", "FakeOffice.dll")):
         raise Failure("an embedded interop assembly was stubbed", "")
-    with open(os.path.join(repo, ".gitignore"), encoding="utf-8") as f:
-        if "interop" in f.read():
-            raise Failure("an embedded interop assembly was gitignored", "")
+    if "interop" in read(os.path.join(repo, ".gitignore")):
+        raise Failure("an embedded interop assembly was gitignored", "")
 
     # CI: FeatureLib gone, the interop assembly committed.
     shutil.copytree(repo, ci, ignore=shutil.ignore_patterns("bin", "obj", "lib"))
@@ -535,33 +497,26 @@ MERGED_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
 def merged(work):
     """A library merged into the output (ILRepack): the output defines its types and no longer references it.
     It ships inside the output, so init must keep it real and committed."""
-    base = os.path.join(work, "merged")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, lib = os.path.join(base, "repo"), os.path.join(base, "repo", "lib")
+    base, repo, _ = scenario(work, "merged")
+    lib = os.path.join(repo, "lib")
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", lib)
     source = "namespace Merged { public static class Json { public static string Write(object o) => \"{}\"; } }\n"
     library = os.path.join(base, "merged-lib")
     os.makedirs(library)
-    with open(os.path.join(library, "Merged.csproj"), "w", encoding="utf-8") as f:
-        f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup></Project>\n')
-    with open(os.path.join(library, "Json.cs"), "w", encoding="utf-8") as f:
-        f.write(source)
+    write(os.path.join(library, "Merged.csproj"), '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup></Project>\n')
+    write(os.path.join(library, "Json.cs"), source)
     run(["dotnet", "build", os.path.join(library, "Merged.csproj"), "-c", "Release", "-nologo", "-v", "q", "-o", lib])
 
     os.makedirs(os.path.join(repo, "merged-src"))
-    with open(os.path.join(repo, "merged-src", "Json.cs"), "w", encoding="utf-8") as f:
-        f.write(source)
-    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write(MERGED_CONSUMER)
-    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
-        f.write("public static class Uses { public static string Run() => Merged.Json.Write(new FeatureLib.Derived()); }\n")
+    write(os.path.join(repo, "merged-src", "Json.cs"), source)
+    write(os.path.join(repo, "Consumer.csproj"), MERGED_CONSUMER)
+    write(os.path.join(repo, "Uses.cs"), "public static class Uses { public static string Run() => Merged.Json.Write(new FeatureLib.Derived()); }\n")
 
     code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
     if code != 0 or "merged into a build output" not in out or "Merged" not in out.split("merged into a build output", 1)[1].split("\n")[0]:
         raise Failure("init did not recognise the merged library", out)
-    with open(os.path.join(repo, ".gitignore"), encoding="utf-8") as f:
-        ignored = f.read()
+    ignored = read(os.path.join(repo, ".gitignore"))
     if "Merged" in ignored or os.path.exists(os.path.join(repo, "Stubs", "Merged.dll")):
         raise Failure("the merged library was stubbed or untracked", ignored)
     return [l for l in out.splitlines() if l.startswith("OK:")][-1]
@@ -584,9 +539,7 @@ PUBLICIZER_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
 def publicizer(work):
     """Krafs.Publicizer on a HintPath reference: in stub mode it publicizes the stub, which must keep the
     private members read - and be found by its file name, versioned or not."""
-    base = os.path.join(work, "publicizer")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "publicizer")
 
     # Two consumers on two versions, so the stubs are versioned (FeatureLib.1.0.0.0.dll).
     for tag in ("v1", "v2"):
@@ -594,15 +547,13 @@ def publicizer(work):
                   tag[1] + ".0.0.0", os.path.join(repo, "lib", tag))
         consumer = os.path.join(repo, tag.upper())
         os.makedirs(consumer)
-        with open(os.path.join(consumer, "Consumer.csproj"), "w", encoding="utf-8") as f:
-            f.write(PUBLICIZER_CONSUMER.format(hint="..\\lib\\" + tag + "\\FeatureLib.dll"))
-        with open(os.path.join(consumer, "Uses.cs"), "w", encoding="utf-8") as f:
-            f.write("public static class Uses { public static string Run() => "
-                    "new FeatureLib.Secretive().hidden + FeatureLib.Secretive.Whisper() + (FeatureLib.Secretive.Mask & 3); }\n")
+        write(os.path.join(consumer, "Consumer.csproj"), PUBLICIZER_CONSUMER.format(hint="..\\lib\\" + tag + "\\FeatureLib.dll"))
+        write(os.path.join(consumer, "Uses.cs"),
+              "public static class Uses { public static string Run() => "
+              "new FeatureLib.Secretive().hidden + FeatureLib.Secretive.Whisper() + (FeatureLib.Secretive.Mask & 3); }\n")
 
     init(repo)
-    with open(os.path.join(repo, "Stubs", "FeatureLib.1.0.0.0", "FeatureLib.api.txt"), encoding="utf-8") as f:
-        listing = f.read()
+    listing = read(os.path.join(repo, "Stubs", "FeatureLib.1.0.0.0", "FeatureLib.api.txt"))
     if "hidden" not in listing or "Whisper" not in listing or "Unused" in listing:
         raise Failure("the stub does not keep exactly the private members read", listing)
 
@@ -611,14 +562,11 @@ def publicizer(work):
 
 def vb(work):
     """A VB.NET consumer: init finds .vbproj, and VB compiles the same against the stub."""
-    base = os.path.join(work, "vb")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "vb")
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
     shutil.copytree(os.path.join(TESTS, "VBConsumer"), repo, dirs_exist_ok=True, ignore=shutil.ignore_patterns("bin", "obj"))
-    with open(os.path.join(repo, "VBConsumer.vbproj"), "w", encoding="utf-8") as f:
-        f.write(VBASIC)
+    write(os.path.join(repo, "VBConsumer.vbproj"), VBASIC)
 
     init(repo)
     return ci_verify(repo, ci, [("VBConsumer.vbproj", "net8.0")])
@@ -626,26 +574,21 @@ def vb(work):
 
 def alias(work):
     """extern alias on a path reference: the stub must carry the alias, or fl:: does not resolve."""
-    base = os.path.join(work, "alias")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "alias")
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
     os.makedirs(repo, exist_ok=True)
-    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write(ALIAS_CONSUMER)
-    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
-        f.write("extern alias fl;\nusing fl::FeatureLib;\n"
-                "public static class Uses { public static int Run() => new Derived().Abstract() + fl::FeatureLib.Constants.Answer; }\n")
+    write(os.path.join(repo, "Consumer.csproj"), ALIAS_CONSUMER)
+    write(os.path.join(repo, "Uses.cs"),
+          "extern alias fl;\nusing fl::FeatureLib;\n"
+          "public static class Uses { public static int Run() => new Derived().Abstract() + fl::FeatureLib.Constants.Answer; }\n")
 
     init(repo)
     return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
 
 def strong_name(work):
     """An old-style Include - the full assembly name - with SpecificVersion: the stub must match it exactly."""
-    base = os.path.join(work, "strong-name")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "strong-name")
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
     write_consumer(repo, "netstandard2.0", "7.3", 7, "modern", "lib\\FeatureLib.dll")
@@ -661,9 +604,7 @@ def directory_build(work, file, nested=False):
     project below it. .targets is imported after the project body - and after MinRef.props. Nested: the
     Directory.Build file only imports build/References.targets, which defines it."""
     name = "directory-" + file.split(".")[-1] + ("-nested" if nested else "")
-    base = os.path.join(work, name)
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, name)
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
     write_consumer(os.path.join(repo, "Consumer"), "netstandard2.0", "7.3", 7, "modern", "unused")
@@ -671,14 +612,13 @@ def directory_build(work, file, nested=False):
                '    <Reference Include="FeatureLib" HintPath="unused" Private="false" />\n', "")
     defining = os.path.join(repo, "build", "References.targets") if nested else os.path.join(repo, file)
     os.makedirs(os.path.dirname(defining), exist_ok=True)
-    with open(defining, "w", encoding="utf-8") as f:
-        f.write('<Project>\n  <ItemGroup>\n'
-                '    <Reference Include="FeatureLib" HintPath="$(MSBuildThisFileDirectory)' + ("..\\" if nested else "") +
-                'lib\\FeatureLib.dll" Private="false" />\n'
-                '  </ItemGroup>\n</Project>\n')
+    write(defining,
+          '<Project>\n  <ItemGroup>\n'
+          '    <Reference Include="FeatureLib" HintPath="$(MSBuildThisFileDirectory)' + ("..\\" if nested else "") +
+          'lib\\FeatureLib.dll" Private="false" />\n'
+          '  </ItemGroup>\n</Project>\n')
     if nested:
-        with open(os.path.join(repo, file), "w", encoding="utf-8") as f:
-            f.write('<Project>\n  <Import Project="build\\References.targets" />\n</Project>\n')
+        write(os.path.join(repo, file), '<Project>\n  <Import Project="build\\References.targets" />\n</Project>\n')
 
     init(repo)
     return ci_verify(repo, ci, [(os.path.join("Consumer", "Consumer.csproj"), "netstandard2.0")])
@@ -689,18 +629,16 @@ def directory_targets_outside(work):
     repositories), so imported after the project body from outside it. init must not edit that file: it
     has to fail - naming the real file - rather than verify a stub build that compiled against it. (A
     file outside imported by an in-repo Directory.Build.targets works: the import goes after it there.)"""
-    base = os.path.join(work, "directory-targets-outside")
-    shutil.rmtree(base, ignore_errors=True)
-    repo = os.path.join(base, "repo")
+    base, repo, _ = scenario(work, "directory-targets-outside")
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
     write_consumer(os.path.join(repo, "Consumer"), "netstandard2.0", "7.3", 7, "modern", "unused")
     replace_in(os.path.join(repo, "Consumer", "Consumer.csproj"),
                '    <Reference Include="FeatureLib" HintPath="unused" Private="false" />\n', "")
-    with open(os.path.join(base, "Directory.Build.targets"), "w", encoding="utf-8") as f:
-        f.write('<Project>\n  <ItemGroup>\n'
-                '    <Reference Include="FeatureLib" HintPath="$(MSBuildThisFileDirectory)repo\\lib\\FeatureLib.dll" Private="false" />\n'
-                '  </ItemGroup>\n</Project>\n')
+    write(os.path.join(base, "Directory.Build.targets"),
+          '<Project>\n  <ItemGroup>\n'
+          '    <Reference Include="FeatureLib" HintPath="$(MSBuildThisFileDirectory)repo\\lib\\FeatureLib.dll" Private="false" />\n'
+          '  </ItemGroup>\n</Project>\n')
 
     code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
     if code == 0 or "still references" not in out or "FeatureLib.dll" not in out:
@@ -709,38 +647,34 @@ def directory_targets_outside(work):
 
 
 def library(work):
-    """A library that is compiled against FeatureLib but never stubbed - a NuGet package (ECommons, built
-    against FFXIVClientStructs), here an --exclude'd one. Calling its Do(1) makes the compiler load
+    """A library that is compiled against FeatureLib but never stubbed - a NuGet package, say;
+    here an --exclude'd one. Calling its Do(1) makes the compiler load
     FeatureLib.OnlyForOverload to rule out Do(OnlyForOverload); the consumer's IL never names it."""
-    base = os.path.join(work, "library")
-    shutil.rmtree(base, ignore_errors=True)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "library")
     lib, vendor = os.path.join(repo, "lib"), os.path.join(repo, "vendor")
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", lib)
     helper = os.path.join(base, "helper")
     os.makedirs(helper)
-    with open(os.path.join(helper, "Helper.csproj"), "w", encoding="utf-8") as f:
-        f.write('<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>\n'
-                f'  <ItemGroup><Reference Include="FeatureLib" HintPath="{os.path.join(lib, "FeatureLib.dll")}" Private="false" /></ItemGroup>\n'
-                '</Project>\n')
-    with open(os.path.join(helper, "Helper.cs"), "w", encoding="utf-8") as f:
-        f.write("public static class Helper\n{\n    public static int Do(int value) => value;\n"
-                "    public static int Do(FeatureLib.OnlyForOverload value) => 0;\n}\n")
+    write(os.path.join(helper, "Helper.csproj"),
+          '<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>\n'
+          f'  <ItemGroup><Reference Include="FeatureLib" HintPath="{os.path.join(lib, "FeatureLib.dll")}" Private="false" /></ItemGroup>\n'
+          '</Project>\n')
+    write(os.path.join(helper, "Helper.cs"),
+          "public static class Helper\n{\n    public static int Do(int value) => value;\n"
+          "    public static int Do(FeatureLib.OnlyForOverload value) => 0;\n}\n")
     run(["dotnet", "build", os.path.join(helper, "Helper.csproj"), "-c", "Release", "-nologo", "-v", "q", "-o", vendor])
     os.remove(os.path.join(vendor, "FeatureLib.dll")) if os.path.exists(os.path.join(vendor, "FeatureLib.dll")) else None
 
-    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write('<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n    <TargetFramework>netstandard2.0</TargetFramework>\n'
-                '    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>\n  </PropertyGroup>\n  <ItemGroup>\n'
-                '    <Reference Include="FeatureLib" HintPath="lib\\FeatureLib.dll" Private="false" />\n'
-                '    <Reference Include="Helper" HintPath="vendor\\Helper.dll" Private="false" />\n  </ItemGroup>\n</Project>\n')
-    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
-        f.write("public static class Uses { public static int Run() => Helper.Do(1) + new FeatureLib.Derived().Abstract(); }\n")
+    write(os.path.join(repo, "Consumer.csproj"),
+          '<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n    <TargetFramework>netstandard2.0</TargetFramework>\n'
+          '    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>\n  </PropertyGroup>\n  <ItemGroup>\n'
+          '    <Reference Include="FeatureLib" HintPath="lib\\FeatureLib.dll" Private="false" />\n'
+          '    <Reference Include="Helper" HintPath="vendor\\Helper.dll" Private="false" />\n  </ItemGroup>\n</Project>\n')
+    write(os.path.join(repo, "Uses.cs"), "public static class Uses { public static int Run() => Helper.Do(1) + new FeatureLib.Derived().Abstract(); }\n")
 
     init(repo, "--exclude", "Helper")
-    with open(os.path.join(repo, "Stubs", "FeatureLib.api.txt"), encoding="utf-8") as f:
-        listing = f.read()
+    listing = read(os.path.join(repo, "Stubs", "FeatureLib.api.txt"))
     if "OnlyForOverload" not in listing:
         raise Failure("the stub lacks the type Helper's overload names", listing)
     return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
@@ -750,18 +684,16 @@ def submodule(work):
     """A project in a git submodule - another repository - compiles against the parent's lib/FeatureLib.dll.
     init must not edit its files (the parent cannot commit them), must still switch the parent's own
     project, and must warn that CI can no longer build the submodule once FeatureLib is untracked."""
-    base = os.path.join(work, "submodule")
-    remove_tree(base)
-    repo, shared = os.path.join(base, "repo"), os.path.join(base, "shared-origin")
+    base, repo, _ = scenario(work, "submodule")
+    shared = os.path.join(base, "shared-origin")
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always"]
 
     os.makedirs(shared)
-    with open(os.path.join(shared, "Shared.csproj"), "w", encoding="utf-8") as f:
-        f.write('<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>\n'
-                '  <ItemGroup><Reference Include="FeatureLib" HintPath="..\\lib\\FeatureLib.dll" Private="false" /></ItemGroup>\n'
-                '</Project>\n')
-    with open(os.path.join(shared, "Shared.cs"), "w", encoding="utf-8") as f:
-        f.write("public static class Shared { public static int Value() => new FeatureLib.Derived().Abstract(); }\n")
+    write(os.path.join(shared, "Shared.csproj"),
+          '<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>\n'
+          '  <ItemGroup><Reference Include="FeatureLib" HintPath="..\\lib\\FeatureLib.dll" Private="false" /></ItemGroup>\n'
+          '</Project>\n')
+    write(os.path.join(shared, "Shared.cs"), "public static class Shared { public static int Value() => new FeatureLib.Derived().Abstract(); }\n")
     run(["git", "init", "-q", shared])
     run(git + ["-C", shared, "add", "-A"])
     run(git + ["-C", shared, "commit", "-qm", "shared"])
@@ -772,12 +704,11 @@ def submodule(work):
     run(git + ["-C", repo, "submodule", "add", "-q", shared, "Shared"])
     # In its own folder: at the root, the SDK's default items would compile the submodule's sources too.
     os.makedirs(os.path.join(repo, "Consumer"))
-    with open(os.path.join(repo, "Consumer", "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write('<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>\n'
-                '  <ItemGroup>\n    <Reference Include="FeatureLib" HintPath="..\\lib\\FeatureLib.dll" Private="false" />\n'
-                '    <ProjectReference Include="..\\Shared\\Shared.csproj" />\n  </ItemGroup>\n</Project>\n')
-    with open(os.path.join(repo, "Consumer", "Uses.cs"), "w", encoding="utf-8") as f:
-        f.write("public static class Uses { public static int Run() => Shared.Value() + new FeatureLib.Derived().Value; }\n")
+    write(os.path.join(repo, "Consumer", "Consumer.csproj"),
+          '<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>\n'
+          '  <ItemGroup>\n    <Reference Include="FeatureLib" HintPath="..\\lib\\FeatureLib.dll" Private="false" />\n'
+          '    <ProjectReference Include="..\\Shared\\Shared.csproj" />\n  </ItemGroup>\n</Project>\n')
+    write(os.path.join(repo, "Consumer", "Uses.cs"), "public static class Uses { public static int Run() => Shared.Value() + new FeatureLib.Derived().Value; }\n")
 
     code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
     if code != 0:
@@ -814,27 +745,29 @@ DIRTY_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
 
 
 def dirty(work):
-    """The build stamps whether the working tree is dirty (GitInfo's IsDirty, EndlessHostRoles). The real
+    """The build stamps whether the working tree is dirty (as GitInfo's IsDirty does). The real
     baseline is built on a clean tree, the stub build after init's edits: the outputs differ in that alone,
     and init must compare against a real build made after its edits too."""
-    base = os.path.join(work, "dirty")
-    remove_tree(base)
-    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    base, repo, ci = scenario(work, "dirty")
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
 
     build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
-    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write(DIRTY_CONSUMER)
-    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
-        f.write("public static class Uses { public static int Run() => (Stamp.Dirty ? 1 : 0) + new FeatureLib.Derived().Abstract(); }\n")
-    with open(os.path.join(repo, ".gitignore"), "w", encoding="utf-8") as f:
-        f.write("bin/\nobj/\n")
+    write(os.path.join(repo, "Consumer.csproj"), DIRTY_CONSUMER)
+    write(os.path.join(repo, "Uses.cs"), "public static class Uses { public static int Run() => (Stamp.Dirty ? 1 : 0) + new FeatureLib.Derived().Abstract(); }\n")
+    write(os.path.join(repo, ".gitignore"), "bin/\nobj/\n")
     run(["git", "init", "-q", repo])
     run(git + ["-C", repo, "add", "-A"])
     run(git + ["-C", repo, "commit", "-qm", "clean"])
 
     init(repo)
     return "init verified a build stamped clean against one stamped dirty"
+
+
+def scenario(work, name):
+    """A fresh directory for one scenario: its base, the repository in it, and the CI copy to make."""
+    base = os.path.join(work, name)
+    remove_tree(base)
+    return base, os.path.join(base, "repo"), os.path.join(base, "ci")
 
 
 def remove_tree(path):
@@ -846,38 +779,41 @@ def remove_tree(path):
         shutil.rmtree(path, onerror=writable)
 
 
-def replace_in(path, old, new):
+def read(path):
     with open(path, encoding="utf-8") as f:
-        text = f.read()
+        return f.read()
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def replace_in(path, old, new):
+    text = read(path)
     if old not in text:
         raise Failure(f"{path} has no {old!r}", text)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text.replace(old, new))
+    write(path, text.replace(old, new))
 
-
-# ----- steps -----
 
 def build_lib(source, tfm, lang, level, runtime, version, output, assembly="FeatureLib"):
     shutil.copytree(os.path.join(TESTS, "FeatureLib"), source, ignore=shutil.ignore_patterns("bin", "obj"))
     project = os.path.join(source, "FeatureLib.csproj")
-    with open(project, encoding="utf-8") as f:
-        text = f.read()
+    text = read(project)
     # Written into the copy rather than passed as -p: a global TargetFramework confuses implicit restore.
     text = text.replace("<TargetFramework>netstandard2.0</TargetFramework>", f"<TargetFramework>{tfm}</TargetFramework>")
     text = text.replace("<FeatureLevel>7</FeatureLevel>", f"<FeatureLevel>{level}</FeatureLevel><LangVersion>{lang}</LangVersion>")
     text = text.replace("<Runtime>modern</Runtime>", f"<Runtime>{runtime}</Runtime>")
     text = text.replace("<AssemblyVersion>1.2.3.4</AssemblyVersion>",
                         f"<AssemblyVersion>{version}</AssemblyVersion><AssemblyName>{assembly}</AssemblyName>")
-    with open(project, "w", encoding="utf-8") as f:
-        f.write(text)
+    write(project, text)
     run(["dotnet", "build", project, "-c", "Release", "-nologo", "-v", "q", "-o", output])
 
 
 def write_consumer(directory, tfm, lang, level, runtime, hint):
     shutil.copytree(os.path.join(TESTS, "Consumer"), directory, dirs_exist_ok=True, ignore=shutil.ignore_patterns("bin", "obj"))
     removes = "\n".join(f'    <Compile Remove="V{v}/**" />' for v in range(level + 1, 15))
-    with open(os.path.join(directory, "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write(CONSUMER.format(tfm=tfm, lang=lang, removes=removes, runtime=runtime, hint=hint))
+    write(os.path.join(directory, "Consumer.csproj"), CONSUMER.format(tfm=tfm, lang=lang, removes=removes, runtime=runtime, hint=hint))
 
 
 def init(repo, *args):
@@ -908,30 +844,37 @@ def main():
     work = os.path.join(tempfile.gettempdir(), "minref-tests")
     print(f"work directory: {work}", flush=True)
 
-    jobs = [(e[0], lambda e=e: entry(work, *e)) for e in ENTRIES] + [("two-versions", lambda: two_versions(work)),
-                                                                ("keep-suggestion", lambda: keep_suggestion(work)),
-                                                                ("fsharp", lambda: fsharp(work)),
-                                                                ("vendor-named", lambda: vendor_named(work)),
-                                                                ("xaml", lambda: xaml(work)),
-                                                                ("facade", lambda: facade(work)),
-                                                                ("copy-local", lambda: copy_local(work)),
-                                                                ("msbuild", lambda: msbuild(work)),
-                                                                ("nopia", lambda: nopia(work)),
-                                                                ("merged", lambda: merged(work)),
-                                                                ("publicizer", lambda: publicizer(work)),
-                                                                ("vb", lambda: vb(work)),
-                                                                ("alias", lambda: alias(work)),
-                                                                ("strong-name", lambda: strong_name(work)),
-                                                                ("directory-props", lambda: directory_build(work, "Directory.Build.props")),
-                                                                ("directory-targets", lambda: directory_build(work, "Directory.Build.targets")),
-                                                                ("directory-targets-nested", lambda: directory_build(work, "Directory.Build.targets", True)),
-                                                                ("directory-targets-outside", lambda: directory_targets_outside(work)),
-                                                                ("library", lambda: library(work)),
-                                                                ("submodule", lambda: submodule(work)),
-                                                                ("dirty", lambda: dirty(work))]
+    jobs = {e[0]: lambda e=e: entry(work, *e) for e in ENTRIES}
+    jobs.update({
+        "two-versions": lambda: two_versions(work),
+        "keep-suggestion": lambda: keep_suggestion(work),
+        "fsharp": lambda: fsharp(work),
+        "vendor-named": lambda: vendor_named(work),
+        "xaml": lambda: xaml(work),
+        "facade": lambda: facade(work),
+        "copy-local": lambda: copy_local(work),
+        "msbuild": lambda: msbuild(work),
+        "nopia": lambda: nopia(work),
+        "merged": lambda: merged(work),
+        "publicizer": lambda: publicizer(work),
+        "vb": lambda: vb(work),
+        "alias": lambda: alias(work),
+        "strong-name": lambda: strong_name(work),
+        "directory-props": lambda: directory_build(work, "Directory.Build.props"),
+        "directory-targets": lambda: directory_build(work, "Directory.Build.targets"),
+        "directory-targets-nested": lambda: directory_build(work, "Directory.Build.targets", nested=True),
+        "directory-targets-outside": lambda: directory_targets_outside(work),
+        "library": lambda: library(work),
+        "submodule": lambda: submodule(work),
+        "dirty": lambda: dirty(work),
+    })
+
+    unknown = wanted - jobs.keys()
+    if unknown:
+        sys.exit("no such entry: " + ", ".join(sorted(unknown)))
 
     failed = []
-    for name, job in jobs:
+    for name, job in jobs.items():
         if wanted and name not in wanted:
             continue
         try:
@@ -947,4 +890,5 @@ def main():
     sys.exit(1 if failed else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

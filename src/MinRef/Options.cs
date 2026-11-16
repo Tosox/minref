@@ -1,147 +1,201 @@
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
+using MinRef.Projects;
 
-namespace MinRef
+namespace MinRef;
+
+/// <summary>Walks a command line; <see cref="Value"/> takes the value of the option just read.</summary>
+internal sealed class ArgReader(IReadOnlyList<string> args)
 {
-    internal sealed class GenerateOptions
+    private int _next;
+
+    public string Current { get; private set; } = "";
+
+    public bool IsOption => Current.StartsWith('-');
+
+    public bool Next()
     {
-        /// <summary>Directories holding the real assemblies: where everything is read from, and what may be trimmed.</summary>
-        public List<string> ReferencesDirectories = new List<string>();
-
-        /// <summary>
-        /// Directories only to resolve from, never to trim: what the consumers get from packages and the
-        /// framework. Reading a consumer attribute's enum argument, for one, needs that enum's assembly.
-        /// </summary>
-        public List<string> SearchDirectories = new List<string>();
-
-        public string OutputDirectory;
-
-        /// <summary>The consumers' compiled assemblies: what decides the surface.</summary>
-        public List<string> Consumers = new List<string>();
-
-        /// <summary>Assemblies to trim. Empty means every assembly in the references directories.</summary>
-        public HashSet<string> Targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        /// <summary>Extra members to keep that no scan can see, for example ones reached by a computed name.</summary>
-        public string KeepFile;
-
-        /// <summary>
-        /// Recover members named only through nameof by pairing typeof and string literals. On by default:
-        /// it can over-include, never under-include, and the members it finds are usually the ones a
-        /// patching consumer cares most about.
-        /// </summary>
-        public bool ScanNameof = true;
-
-        public static GenerateOptions Parse(IReadOnlyList<string> args, out string error)
-        {
-            var o = new GenerateOptions();
-            error = null;
-
-            try
-            {
-                for (var i = 0; i < args.Count; i++)
-                {
-                    var a = args[i];
-                    string Next()
-                    {
-                        if (i + 1 >= args.Count) throw new ArgumentException($"{a} needs a value");
-                        return args[++i];
-                    }
-
-                    switch (a)
-                    {
-                        case "--refs": o.ReferencesDirectories.Add(Next()); break;
-                        case "--search": o.SearchDirectories.Add(Next()); break;
-                        case "--out": o.OutputDirectory = Next(); break;
-                        case "--target": o.Targets.Add(Next()); break;
-                        case "--keep": o.KeepFile = Next(); break;
-                        case "--no-nameof-scan": o.ScanNameof = false; break;
-
-                        default:
-                            if (a.StartsWith("-")) throw new ArgumentException($"unknown option '{a}'");
-                            o.Consumers.Add(a);
-                            break;
-                    }
-                }
-            }
-            catch (ArgumentException ex)
-            {
-                error = ex.Message;
-                return null;
-            }
-
-            if (o.ReferencesDirectories.Count == 0) error = "--refs is required";
-            else if (o.ReferencesDirectories.FirstOrDefault(d => !Directory.Exists(d)) is string absent) error = $"--refs directory not found: {absent}";
-            else if (string.IsNullOrEmpty(o.OutputDirectory)) error = "--out is required";
-            else if (o.Consumers.Count == 0) error = "at least one consumer assembly is required";
-            else if (o.Consumers.FirstOrDefault(c => !File.Exists(c)) is string missing) error = $"assembly not found: {missing}";
-            else if (o.KeepFile != null && !File.Exists(o.KeepFile)) error = $"--keep file not found: {o.KeepFile}";
-
-            return error == null ? o : null;
-        }
-
-        /// <summary>
-        /// These options as arguments again, with paths relative to <paramref name="baseDirectory"/> and
-        /// forward slashes, so `regenerate` can replay them from there on any machine.
-        /// </summary>
-        public List<string> ToArgs(string baseDirectory)
-        {
-            string Relative(string path) =>
-                Path.GetRelativePath(Path.GetFullPath(baseDirectory), Path.GetFullPath(path)).Replace('\\', '/');
-
-            var args = new List<string> { "--out", "." };
-
-            foreach (var directory in ReferencesDirectories) args.AddRange(new[] { "--refs", Relative(directory) });
-            foreach (var directory in SearchDirectories) args.AddRange(new[] { "--search", Relative(directory) });
-            foreach (var target in Targets) args.AddRange(new[] { "--target", target });
-
-            if (KeepFile != null) args.AddRange(new[] { "--keep", Relative(KeepFile) });
-            if (!ScanNameof) args.Add("--no-nameof-scan");
-
-            args.AddRange(Consumers.Select(Relative));
-            return args;
-        }
+        if (_next >= args.Count) return false;
+        Current = args[_next++];
+        return true;
     }
 
-    internal sealed class VerifyOptions
+    public string Value() =>
+        _next < args.Count ? args[_next++] : throw new UsageException($"{Current} needs a value");
+
+    public UsageException Unknown() => new($"unknown option '{Current}'");
+}
+
+internal sealed class GenerateOptions
+{
+    /// <summary>Directories holding the real assemblies: what is read, and what may be trimmed.</summary>
+    public List<string> ReferencesDirectories { get; } = [];
+
+    /// <summary>Directories to resolve from but never trim: packages and the framework.</summary>
+    public List<string> SearchDirectories { get; } = [];
+
+    public string OutputDirectory { get; set; } = "";
+
+    /// <summary>The consumers' compiled assemblies: what decides the surface.</summary>
+    public List<string> Consumers { get; } = [];
+
+    /// <summary>Assemblies to trim. Empty means every assembly in the references directories.</summary>
+    public HashSet<string> Targets { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public string? KeepFile { get; set; }
+
+    /// <summary>Pair typeof with string literals to find members named only through nameof.</summary>
+    public bool ScanNameof { get; set; } = true;
+
+    public static GenerateOptions Parse(IReadOnlyList<string> args)
     {
-        public string Expected;
-        public string Actual;
+        var options = new GenerateOptions();
 
-        /// <summary>Assemblies to compare references into. Empty means all of them.</summary>
-        public HashSet<string> Targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        public static VerifyOptions Parse(IReadOnlyList<string> args, out string error)
+        for (var reader = new ArgReader(args); reader.Next();)
         {
-            var o = new VerifyOptions();
-            var positional = new List<string>();
-            error = null;
-
-            for (var i = 0; i < args.Count; i++)
+            switch (reader.Current)
             {
-                if (args[i] == "--target")
-                {
-                    if (i + 1 >= args.Count) { error = "--target needs a value"; return null; }
-                    o.Targets.Add(args[++i]);
-                }
-                else if (args[i].StartsWith("-"))
-                {
-                    error = $"unknown option '{args[i]}'";
-                    return null;
-                }
-                else positional.Add(args[i]);
+                case "--refs": options.ReferencesDirectories.Add(reader.Value()); break;
+                case "--search": options.SearchDirectories.Add(reader.Value()); break;
+                case "--out": options.OutputDirectory = reader.Value(); break;
+                case "--target": options.Targets.Add(reader.Value()); break;
+                case "--keep": options.KeepFile = reader.Value(); break;
+                case "--no-nameof-scan": options.ScanNameof = false; break;
+
+                default:
+                    if (reader.IsOption) throw reader.Unknown();
+                    options.Consumers.Add(reader.Current);
+                    break;
             }
-
-            if (positional.Count != 2) { error = "verify takes exactly two assemblies"; return null; }
-            o.Expected = positional[0];
-            o.Actual = positional[1];
-
-            if (!File.Exists(o.Expected)) error = $"assembly not found: {o.Expected}";
-            else if (!File.Exists(o.Actual)) error = $"assembly not found: {o.Actual}";
-
-            return error == null ? o : null;
         }
+
+        if (options.ReferencesDirectories.Count == 0) throw new UsageException("--refs is required");
+        if (options.ReferencesDirectories.FirstOrDefault(d => !Directory.Exists(d)) is string absent)
+            throw new UsageException($"--refs directory not found: {absent}");
+        if (options.OutputDirectory.Length == 0) throw new UsageException("--out is required");
+        if (options.Consumers.Count == 0) throw new UsageException("at least one consumer assembly is required");
+        if (options.Consumers.FirstOrDefault(c => !File.Exists(c)) is string missing)
+            throw new UsageException($"assembly not found: {missing}");
+        if (options.KeepFile != null && !File.Exists(options.KeepFile))
+            throw new UsageException($"--keep file not found: {options.KeepFile}");
+
+        return options;
+    }
+
+    /// <summary>
+    /// These options as arguments again, paths relative to the output directory, so `regenerate`
+    /// can replay them from there on any machine.
+    /// </summary>
+    public List<string> ToArgs()
+    {
+        string Relative(string path) => RepositoryFiles.Relative(OutputDirectory, path);
+
+        List<string> args = ["--out", "."];
+
+        foreach (var directory in ReferencesDirectories) args.AddRange(["--refs", Relative(directory)]);
+        foreach (var directory in SearchDirectories) args.AddRange(["--search", Relative(directory)]);
+        foreach (var target in Targets) args.AddRange(["--target", target]);
+
+        if (KeepFile != null) args.AddRange(["--keep", Relative(KeepFile)]);
+        if (!ScanNameof) args.Add("--no-nameof-scan");
+
+        args.AddRange(Consumers.Select(Relative));
+        return args;
+    }
+}
+
+internal sealed class InitOptions
+{
+    /// <summary>
+    /// What init saves in minref.args instead of assembly paths: regenerate asks MSBuild again on
+    /// whatever machine it runs, so no machine's paths end up committed.
+    /// </summary>
+    public const string ProjectOption = "--project";
+
+    /// <summary>The stubs directory; null for the default.</summary>
+    public string? Out { get; private set; }
+
+    /// <summary>Full paths. Empty means every project under the current directory.</summary>
+    public List<string> Projects { get; } = [];
+
+    /// <summary>Assemblies that stay ordinary, committed references.</summary>
+    public HashSet<string> Excluded { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public HashSet<string> Targets { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Full path.</summary>
+    public string? KeepFile { get; private set; }
+
+    /// <summary>"vs" or a path to MSBuild.exe; null builds with dotnet.</summary>
+    public string? MSBuildTool { get; private set; }
+
+    public bool ScanNameof { get; private set; } = true;
+
+    public static InitOptions Parse(IReadOnlyList<string> args)
+    {
+        var options = new InitOptions();
+
+        for (var reader = new ArgReader(args); reader.Next();)
+        {
+            switch (reader.Current)
+            {
+                case "--out": options.Out = reader.Value(); break;
+                case ProjectOption: options.Projects.Add(Path.GetFullPath(reader.Value())); break;
+                case "--exclude": options.Excluded.Add(reader.Value()); break;
+                case "--target": options.Targets.Add(reader.Value()); break;
+                case "--keep": options.KeepFile = Path.GetFullPath(reader.Value()); break;
+                case "--msbuild": options.MSBuildTool = reader.Value(); break;
+                case "--no-nameof-scan": options.ScanNameof = false; break;
+                default: throw reader.Unknown();
+            }
+        }
+
+        if (options.KeepFile != null && !File.Exists(options.KeepFile))
+            throw new UsageException($"--keep file not found: {options.KeepFile}");
+
+        return options;
+    }
+
+    /// <summary>What regenerate replays: the options and the projects, relative to the stubs directory.</summary>
+    public List<string> ToArgs(string stubs, IEnumerable<string> projects)
+    {
+        List<string> args = [];
+
+        foreach (var assembly in Excluded) args.AddRange(["--exclude", assembly]);
+        if (MSBuildTool != null) args.AddRange(["--msbuild", MSBuildTool]);
+        foreach (var target in Targets) args.AddRange(["--target", target]);
+        if (KeepFile != null) args.AddRange(["--keep", RepositoryFiles.Relative(stubs, KeepFile)]);
+        if (!ScanNameof) args.Add("--no-nameof-scan");
+
+        foreach (var project in projects) args.AddRange([ProjectOption, RepositoryFiles.Relative(stubs, project)]);
+        return args;
+    }
+}
+
+internal sealed class VerifyOptions
+{
+    public required string Expected { get; init; }
+    public required string Actual { get; init; }
+
+    /// <summary>Assemblies to compare references into. Empty means all of them.</summary>
+    public HashSet<string> Targets { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public static VerifyOptions Parse(IReadOnlyList<string> args)
+    {
+        List<string> assemblies = [];
+        List<string> targets = [];
+
+        for (var reader = new ArgReader(args); reader.Next();)
+        {
+            if (reader.Current == "--target") targets.Add(reader.Value());
+            else if (reader.IsOption) throw reader.Unknown();
+            else assemblies.Add(reader.Current);
+        }
+
+        if (assemblies.Count != 2) throw new UsageException("verify takes exactly two assemblies");
+        if (assemblies.FirstOrDefault(a => !File.Exists(a)) is string missing)
+            throw new UsageException($"assembly not found: {missing}");
+
+        var options = new VerifyOptions { Expected = assemblies[0], Actual = assemblies[1] };
+        options.Targets.UnionWith(targets);
+        return options;
     }
 }
