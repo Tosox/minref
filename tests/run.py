@@ -28,7 +28,8 @@ tests/VBConsumer (a .vbproj) against FeatureLib; "alias" an extern alias on a pa
 "strong-name" a full assembly name as Include, SpecificVersion on; "directory-props" and
 "directory-targets" the reference in a Directory.Build file instead of the project ("-nested": in a
 file the Directory.Build.targets imports; "-outside": in a file outside the repository, which init must
-refuse).
+refuse). "library": a library compiled against FeatureLib but not stubbed (a NuGet package), whose
+overload makes the compiler load a FeatureLib type the consumer never names.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -705,6 +706,43 @@ def directory_targets_outside(work):
     return [l for l in out.splitlines() if "still references" in l][0].strip()[:100]
 
 
+def library(work):
+    """A library that is compiled against FeatureLib but never stubbed - a NuGet package (ECommons, built
+    against FFXIVClientStructs), here an --exclude'd one. Calling its Do(1) makes the compiler load
+    FeatureLib.OnlyForOverload to rule out Do(OnlyForOverload); the consumer's IL never names it."""
+    base = os.path.join(work, "library")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    lib, vendor = os.path.join(repo, "lib"), os.path.join(repo, "vendor")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", lib)
+    helper = os.path.join(base, "helper")
+    os.makedirs(helper)
+    with open(os.path.join(helper, "Helper.csproj"), "w", encoding="utf-8") as f:
+        f.write('<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>\n'
+                f'  <ItemGroup><Reference Include="FeatureLib" HintPath="{os.path.join(lib, "FeatureLib.dll")}" Private="false" /></ItemGroup>\n'
+                '</Project>\n')
+    with open(os.path.join(helper, "Helper.cs"), "w", encoding="utf-8") as f:
+        f.write("public static class Helper\n{\n    public static int Do(int value) => value;\n"
+                "    public static int Do(FeatureLib.OnlyForOverload value) => 0;\n}\n")
+    run(["dotnet", "build", os.path.join(helper, "Helper.csproj"), "-c", "Release", "-nologo", "-v", "q", "-o", vendor])
+    os.remove(os.path.join(vendor, "FeatureLib.dll")) if os.path.exists(os.path.join(vendor, "FeatureLib.dll")) else None
+
+    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
+        f.write('<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n    <TargetFramework>netstandard2.0</TargetFramework>\n'
+                '    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>\n  </PropertyGroup>\n  <ItemGroup>\n'
+                '    <Reference Include="FeatureLib" HintPath="lib\\FeatureLib.dll" Private="false" />\n'
+                '    <Reference Include="Helper" HintPath="vendor\\Helper.dll" Private="false" />\n  </ItemGroup>\n</Project>\n')
+    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
+        f.write("public static class Uses { public static int Run() => Helper.Do(1) + new FeatureLib.Derived().Abstract(); }\n")
+
+    init(repo, "--exclude", "Helper")
+    with open(os.path.join(repo, "Stubs", "FeatureLib.api.txt"), encoding="utf-8") as f:
+        if "OnlyForOverload" not in f.read():
+            raise Failure("the stub lacks the type Helper's overload names")
+    return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
+
+
 def replace_in(path, old, new):
     with open(path, encoding="utf-8") as f:
         text = f.read()
@@ -784,7 +822,8 @@ def main():
                                                                 ("directory-props", lambda: directory_build(work, "Directory.Build.props")),
                                                                 ("directory-targets", lambda: directory_build(work, "Directory.Build.targets")),
                                                                 ("directory-targets-nested", lambda: directory_build(work, "Directory.Build.targets", True)),
-                                                                ("directory-targets-outside", lambda: directory_targets_outside(work))]
+                                                                ("directory-targets-outside", lambda: directory_targets_outside(work)),
+                                                                ("library", lambda: library(work))]
 
     failed = []
     for name, job in jobs:

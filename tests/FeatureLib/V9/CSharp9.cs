@@ -36,4 +36,16 @@ namespace FeatureLib
         public static unsafe delegate*<string, void> Logger() => null;
         public static unsafe delegate* unmanaged[Cdecl]<int, int> Unmanaged() => null;
     }
+
+    // FFXIVClientStructs' shape: a struct of function pointers (a virtual table). Every instance field of a
+    // kept struct is kept, so the types named only inside those signatures have to be kept too.
+    public unsafe struct VirtualTable
+    {
+        public delegate* unmanaged[Cdecl]<VirtualTable*, OnlyInFunctionPointer*, void> Destroy;
+        public delegate*<OnlyAsFunctionPointerResult> Create;
+    }
+
+    public struct OnlyInFunctionPointer { public int Handle; }
+
+    public struct OnlyAsFunctionPointerResult { public int Value; }
 }

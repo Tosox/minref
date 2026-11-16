@@ -254,3 +254,12 @@ namespace FeatureLib
         public OnlyInSignature() { }
     }
 }
+
+namespace FeatureLib
+{
+    // Named only in a signature of another library (the "library" scenario's Helper.Do overload): the
+    // consumer never uses it, yet the compiler loads it to rule that overload out.
+    public class OnlyForOverload
+    {
+    }
+}

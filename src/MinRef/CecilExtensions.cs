@@ -44,19 +44,20 @@ namespace MinRef
                     case IModifierType modified:
                         foreach (var named in modified.ModifierType.NamedTypes()) yield return named;
                         break;
+
+                    // A TypeSpecification too, with no element type: handled after the loop, it was never
+                    // reached - FFXIVClientStructs' virtual tables kept fields of delegate*<hkTypeInfoRegistry*>
+                    // without the type, and Cecil refused to write the stub.
+                    case FunctionPointerType function:
+                        foreach (var named in function.ReturnType.NamedTypes()) yield return named;
+                        foreach (var named in function.Parameters.SelectMany(p => p.ParameterType.NamedTypes())) yield return named;
+                        yield break;
                 }
 
                 type = specification.ElementType;
             }
 
-            if (type is FunctionPointerType function)
-            {
-                foreach (var named in function.ReturnType.NamedTypes()) yield return named;
-                foreach (var named in function.Parameters.SelectMany(p => p.ParameterType.NamedTypes())) yield return named;
-                yield break;
-            }
-
-            if (!(type is GenericParameter)) yield return type;
+            if (type != null && !(type is GenericParameter)) yield return type;
         }
 
         /// <summary>Everything in a type that can carry custom attributes, the type itself included.</summary>

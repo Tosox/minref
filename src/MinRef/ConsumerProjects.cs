@@ -25,6 +25,12 @@ namespace MinRef
         /// <summary>The references it would lose in CI: files referenced by path, outside any package.</summary>
         public List<StubbedReference> References = new List<StubbedReference>();
 
+        /// <summary>HintPath references into a restored packages folder (packages.config): CI restores them, never stubbed.</summary>
+        public List<string> FromPackages = new List<string>();
+
+        /// <summary>Every assembly it was compiled against (ReferencePath), as found after the build.</summary>
+        public List<string> Compiled = new List<string>();
+
         /// <summary>Where its built references were found - packages and framework - to resolve from, never to trim.</summary>
         public List<string> SearchDirectories = new List<string>();
 
@@ -52,11 +58,13 @@ namespace MinRef
     {
         /// <summary>Every project at every target framework, keeping only those with something to stub.</summary>
         /// <param name="excluded">Assemblies never stubbed (--exclude): they stay ordinary, committed references.</param>
+        /// <param name="fromPackages">References skipped as restored packages - so "nothing to stub" can say why.</param>
         public static List<Consumer> Discover(IEnumerable<string> projects, string stubs, ICollection<string> targets,
-                                              ICollection<string> excluded)
+                                              ICollection<string> excluded, out List<string> fromPackages)
         {
             var root = RepositoryFiles.RepositoryRoot(stubs);
             var consumers = MSBuild.InParallel(projects, p => Evaluate(root, stubs, p, targets).ToList()).SelectMany(c => c).ToList();
+            fromPackages = consumers.SelectMany(c => c.FromPackages).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
             foreach (var consumer in consumers)
             {
@@ -121,6 +129,7 @@ namespace MinRef
             if (result.Code != 0) return;   // only a help for reading attributes; the build itself succeeded
 
             var json = JsonDocument.Parse(result.Stdout).RootElement;
+            consumer.Compiled = MSBuild.Items(json, "ReferencePath").Select(i => MSBuild.Metadata(i, "FullPath")).Where(p => p.Length > 0).ToList();
             consumer.SearchDirectories = MSBuild.Items(json, "ReferencePath")
                 .Select(i => Path.GetDirectoryName(MSBuild.Metadata(i, "FullPath")))
                 .Where(d => !string.IsNullOrEmpty(d))
@@ -203,7 +212,8 @@ namespace MinRef
                 if (hint.Length == 0) continue;
 
                 var file = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(project), hint));
-                if (!File.Exists(file) || IsPackageCache(file) || RepositoryFiles.IsInside(file, stubs)) continue;
+                if (!File.Exists(file) || RepositoryFiles.IsInside(file, stubs)) continue;
+                if (IsPackageCache(file)) { consumer.FromPackages.Add(file); continue; }
 
                 AssemblyNameReference assembly;
                 try { using (var a = AssemblyDefinition.ReadAssembly(file)) assembly = AssemblyNameReference.Parse(a.Name.FullName); }

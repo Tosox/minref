@@ -29,7 +29,11 @@ namespace Consumer
             delegate*<string, void> logger = Native.Logger();
             delegate* unmanaged[Cdecl]<int, int> unmanaged = Native.Unmanaged();
 
-            return age + plain.Value + init.Id + called + (same ? 1 : 0) + text.Length + (logger == null ? 0 : 1) + (unmanaged == null ? 0 : 1);
+            // Only the struct is named; its function-pointer fields name the other two.
+            var table = default(VirtualTable);
+
+            return age + plain.Value + init.Id + called + (same ? 1 : 0) + text.Length + (logger == null ? 0 : 1) + (unmanaged == null ? 0 : 1)
+                + (table.Destroy == null ? 0 : 1);
         }
 
         private static int Twice(int x) => x * 2;

@@ -49,9 +49,15 @@ namespace MinRef
             var tool = UseMSBuild(options);
             if (tool != null) return Fail(tool);
 
-            var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options), Excluded(options));
+            var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options), Excluded(options), out var fromPackages);
             if (consumers.Count == 0)
             {
+                // Plankton: every HintPath points into a packages.config folder, which a CI restore fills.
+                if (fromPackages.Count > 0)
+                    return Fail("nothing to stub: every assembly referenced by HintPath comes from a restored NuGet packages folder " +
+                                $"({string.Join(", ", fromPackages.Select(Path.GetFileName).Distinct(StringComparer.OrdinalIgnoreCase).Take(4))}" +
+                                $"{(fromPackages.Count > 4 ? ", ..." : "")}), which a CI restore fills too.");
+
                 var inTargets = ConsumerProjects.ReferencesInTargets(projects);
                 if (inTargets.Count > 0)
                     return Fail("the references are added inside a target, which runs during the build - after the evaluation " +
@@ -338,7 +344,7 @@ namespace MinRef
                 return 0;
             }
 
-            var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options), Excluded(options));
+            var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options), Excluded(options), out _);
             if (consumers.Count == 0)
             {
                 Console.WriteLine("no real assemblies on disk - nothing to regenerate from");
@@ -428,6 +434,31 @@ namespace MinRef
             catch (UnauthorizedAccessException) { }
         }
 
+        /// <summary>
+        /// Libraries the consumers compile against that are not stubbed yet reference a target themselves - a
+        /// NuGet package built against the game, another project's output, an --exclude'd DLL. The compiler
+        /// reads their signatures while binding the consumer and loads the target types those name - to rule
+        /// out an overload, say - though the consumer's IL never mentions them. Read as consumers too: Artisan
+        /// failed with CS7069 for FFXIVClientStructs types only ECommons (a package) names.
+        /// </summary>
+        private static IEnumerable<string> CompiledAgainstTargets(List<Consumer> consumers, List<StubbedReference> references)
+        {
+            var stubbed = new HashSet<string>(references.Select(r => Path.GetFullPath(r.File)), StringComparer.OrdinalIgnoreCase);
+            var targets = new HashSet<string>(references.Select(r => r.Assembly), StringComparer.OrdinalIgnoreCase);
+            var outputs = new HashSet<string>(consumers.SelectMany(c => new[] { c.TargetPath, c.DebugTargetPath }).Where(p => p != null),
+                                              StringComparer.OrdinalIgnoreCase);
+
+            foreach (var file in consumers.SelectMany(c => c.Compiled).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (stubbed.Contains(file) || outputs.Contains(file) || !File.Exists(file)) continue;
+
+                bool referencesTarget;
+                try { referencesTarget = ReferenceResolver.Read(file).MainModule.AssemblyReferences.Any(a => targets.Contains(a.Name)); }
+                catch (BadImageFormatException) { continue; }
+                if (referencesTarget) yield return file;
+            }
+        }
+
         /// <summary>Generates the stubs, then the props and the saved options that depend on what was generated.</summary>
         private static int Generate(List<Consumer> consumers, string stubs, List<string> options)
         {
@@ -452,6 +483,7 @@ namespace MinRef
             generate.AddRange(consumers.SelectMany(c => new[] { c.TargetPath, c.DebugTargetPath })
                 .Where(p => p != null && File.Exists(p))
                 .Distinct(StringComparer.OrdinalIgnoreCase));
+            generate.AddRange(CompiledAgainstTargets(consumers, references));
 
             var code = Program.Generate(generate, saveArgs: false);
             if (code != 0) return code;
