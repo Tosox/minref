@@ -53,12 +53,21 @@ namespace MinRef
         /// <summary>The version the reference names; failing that the newest, as the one version was before.</summary>
         public override AssemblyDefinition Resolve(AssemblyNameReference name)
         {
-            if (!Assemblies.TryGetValue(name.Name, out var versions))
-                return base.Resolve(name, new ReaderParameters { AssemblyResolver = this, InMemory = true });
+            if (Assemblies.TryGetValue(name.Name, out var versions))
+                return versions.FirstOrDefault(v => v.Name.Version == name.Version)
+                    ?? versions.OrderByDescending(v => v.Name.Version).First();
 
-            return versions.FirstOrDefault(v => v.Name.Version == name.Version)
-                ?? versions.OrderByDescending(v => v.Name.Version).First();
+            // Failures remembered too - Cecil caches only what it finds. A large consumer resolves the definition
+            // of every generic it calls (CheckConstraints), many in assemblies on no search path (Unity modules):
+            // each miss probed every directory again and threw, and EndlessHostRoles spent minutes on it.
+            if (_searched.TryGetValue(name.FullName, out var known))
+                return known ?? throw new AssemblyResolutionException(name);
+
+            try { return _searched[name.FullName] = base.Resolve(name, new ReaderParameters { AssemblyResolver = this, InMemory = true }); }
+            catch (AssemblyResolutionException) { _searched[name.FullName] = null; throw; }
         }
+
+        private readonly Dictionary<string, AssemblyDefinition> _searched = new Dictionary<string, AssemblyDefinition>(StringComparer.Ordinal);
 
         /// <summary>
         /// Into memory, the file closed at once. Held open, a reference that is also a consumer's output

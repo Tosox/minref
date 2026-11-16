@@ -194,6 +194,15 @@ namespace MinRef
             return null;
         }
 
+        /// <summary>A real build into a fresh scratch directory; its output, or null when it does not build.</summary>
+        private static string RebuildInScratch(Consumer consumer, string configuration, string[] framework, string scratch, int index, string real)
+        {
+            var again = Path.Combine(scratch, index + "-real");
+            return MSBuild.Build(consumer.Project, configuration, new[] { "-o", again }.Concat(framework).ToArray())
+                ? Path.Combine(again, Path.GetFileName(real))
+                : null;
+        }
+
         /// <summary>
         /// Builds each project against the stubs alone, as CI will - in Release and, where it was read, in
         /// Debug - and verifies each build against its real one.
@@ -233,14 +242,38 @@ namespace MinRef
                     var built = MSBuild.Build(consumer.Project, configuration, out var log, extra.ToArray());
                     var actual = inScratch ? Path.Combine(output, Path.GetFileName(real)) : real;
 
+                    var matched = false;
                     if (built)
                     {
                         Console.WriteLine();
-                        failed |= Verifier.Run(new VerifyOptions { Expected = expected, Actual = actual }) != 0;
+                        matched = Verifier.Run(new VerifyOptions { Expected = expected, Actual = actual }) == 0;
+
+                        // Kept for a second look: the in-place rebuild below overwrites it.
+                        if (!matched && !inScratch)
+                        {
+                            var copy = Path.Combine(output, "stub-" + Path.GetFileName(real));
+                            File.Copy(actual, copy, true);
+                            actual = copy;
+                        }
                     }
 
-                    if (!inScratch && !MSBuild.Build(consumer.Project, configuration, framework))
+                    var rebuilt = inScratch || MSBuild.Build(consumer.Project, configuration, framework);
+                    if (!rebuilt)
                         Console.Error.WriteLine($"warning: could not rebuild {Path.GetFileName(consumer.Project)} {configuration} against the real assemblies");
+
+                    // The baseline was built before init edited the repository. A build that stamps the working
+                    // tree's state into its output differs from one made after the edits for that alone
+                    // (GitInfo's IsDirty in EndlessHostRoles): compare with a real build made after them too.
+                    if (built && !matched)
+                    {
+                        var fresh = !inScratch ? (rebuilt ? real : null) : RebuildInScratch(consumer, configuration, framework, scratch, i, real);
+                        if (fresh != null)
+                        {
+                            Console.WriteLine("The real build above predates init's edits; against one made after them:");
+                            matched = Verifier.Run(new VerifyOptions { Expected = fresh, Actual = actual }) == 0;
+                        }
+                    }
+                    failed |= built && !matched;
 
                     if (!built)
                     {

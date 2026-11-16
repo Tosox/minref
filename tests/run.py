@@ -31,6 +31,7 @@ file the Directory.Build.targets imports; "-outside": in a file outside the repo
 refuse). "library": a library compiled against FeatureLib but not stubbed (a NuGet package), whose
 overload makes the compiler load a FeatureLib type the consumer never names.
 "submodule": a project in a git submodule using the parent's FeatureLib - left alone, with a warning.
+"dirty": the build stamps git's dirty state, which init's own edits change.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -597,7 +598,7 @@ def publicizer(work):
             f.write(PUBLICIZER_CONSUMER.format(hint="..\\lib\\" + tag + "\\FeatureLib.dll"))
         with open(os.path.join(consumer, "Uses.cs"), "w", encoding="utf-8") as f:
             f.write("public static class Uses { public static string Run() => "
-                    "new FeatureLib.Secretive().hidden + FeatureLib.Secretive.Whisper(); }\n")
+                    "new FeatureLib.Secretive().hidden + FeatureLib.Secretive.Whisper() + (FeatureLib.Secretive.Mask & 3); }\n")
 
     init(repo)
     with open(os.path.join(repo, "Stubs", "FeatureLib.1.0.0.0", "FeatureLib.api.txt"), encoding="utf-8") as f:
@@ -790,6 +791,52 @@ def submodule(work):
     return [l for l in out.splitlines() if l.startswith("OK:")][-1]
 
 
+DIRTY_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <AssemblyName>Consumer</AssemblyName>
+    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="FeatureLib" HintPath="lib\\\\FeatureLib.dll" Private="false" />
+  </ItemGroup>
+  <!-- What GitInfo does: the working tree's state, compiled in. -->
+  <Target Name="StampDirty" BeforeTargets="CoreCompile">
+    <Exec Command="git status --porcelain" ConsoleToMSBuild="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_Porcelain" />
+    </Exec>
+    <WriteLinesToFile File="$(IntermediateOutputPath)Stamp.cs" Overwrite="true" WriteOnlyWhenDifferent="true"
+                      Lines="public static class Stamp { public const bool Dirty = $([MSBuild]::ValueOrDefault('$(_Porcelain)', '').Length) != 0%3B }" />
+    <ItemGroup><Compile Include="$(IntermediateOutputPath)Stamp.cs" /></ItemGroup>
+  </Target>
+</Project>
+"""
+
+
+def dirty(work):
+    """The build stamps whether the working tree is dirty (GitInfo's IsDirty, EndlessHostRoles). The real
+    baseline is built on a clean tree, the stub build after init's edits: the outputs differ in that alone,
+    and init must compare against a real build made after its edits too."""
+    base = os.path.join(work, "dirty")
+    remove_tree(base)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
+        f.write(DIRTY_CONSUMER)
+    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
+        f.write("public static class Uses { public static int Run() => (Stamp.Dirty ? 1 : 0) + new FeatureLib.Derived().Abstract(); }\n")
+    with open(os.path.join(repo, ".gitignore"), "w", encoding="utf-8") as f:
+        f.write("bin/\nobj/\n")
+    run(["git", "init", "-q", repo])
+    run(git + ["-C", repo, "add", "-A"])
+    run(git + ["-C", repo, "commit", "-qm", "clean"])
+
+    init(repo)
+    return "init verified a build stamped clean against one stamped dirty"
+
+
 def remove_tree(path):
     """shutil.rmtree, through git's read-only object files (Windows refuses to delete those)."""
     def writable(function, target, _):
@@ -880,7 +927,8 @@ def main():
                                                                 ("directory-targets-nested", lambda: directory_build(work, "Directory.Build.targets", True)),
                                                                 ("directory-targets-outside", lambda: directory_targets_outside(work)),
                                                                 ("library", lambda: library(work)),
-                                                                ("submodule", lambda: submodule(work))]
+                                                                ("submodule", lambda: submodule(work)),
+                                                                ("dirty", lambda: dirty(work))]
 
     failed = []
     for name, job in jobs:

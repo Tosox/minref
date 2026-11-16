@@ -6,6 +6,10 @@ namespace FeatureLib
     {
         private int hidden = 1;
         private static string Whisper() => "psst";
+
+        // Inlined into the consumer like any const - so nothing names it, private or not (EndlessHostRoles
+        // reads DoorsSystemType.IdMask through the BepInEx publicizer).
+        private const int Mask = 31;
         private int Unused() => 0;
     }
 }

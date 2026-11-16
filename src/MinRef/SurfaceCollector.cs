@@ -349,6 +349,11 @@ namespace MinRef
 
                     else if (instruction.OpCode.Code == Code.Ldstr && instruction.Operand is string text)
                         names.Add(text);
+
+                    // Or as a generic argument, no typeof at all: EndlessHostRoles'
+                    // GetStateMachineMoveNext<AirshipExileController>(nameof(AirshipExileController.WrapUpAndSpawn)).
+                    else if (instruction.Operand is MethodReference called)
+                        types.AddRange(GenericArguments(called).SelectMany(a => a.NamedTypes()).Select(Resolve).Where(t => t != null));
                 }
 
                 Pair(types, names);
@@ -376,6 +381,11 @@ namespace MinRef
                 Pair(types, names);
             }
         }
+
+        /// <summary>The type arguments a call supplies: the method's own, and its declaring type's (Helper&lt;X&gt;.Find).</summary>
+        private static IEnumerable<TypeReference> GenericArguments(MethodReference method) =>
+            (method is GenericInstanceMethod instance ? instance.GenericArguments : Enumerable.Empty<TypeReference>())
+                .Concat(method.DeclaringType is GenericInstanceType declaring ? declaring.GenericArguments : Enumerable.Empty<TypeReference>());
 
         private void CollectArgument(object value, List<TypeDefinition> types, List<string> names)
         {
@@ -476,9 +486,11 @@ namespace MinRef
             AddAttributeTypes(type);
             foreach (var implementation in type.Interfaces) AddAttributeTypes(implementation);
 
-            // Values the consumer inlines: enum members and constants. A trimmed one does not compile.
+            // Values the consumer inlines: enum members and constants. A trimmed one does not compile. Private
+            // ones too: a publicizer or InternalsVisibleTo makes them usable, and inlined, nothing names them
+            // (EndlessHostRoles reads DoorsSystemType's private IdMask through the BepInEx publicizer).
             foreach (var field in type.Fields)
-                if (type.IsEnum || (IsConstant(field) && IsVisible(field)))
+                if (type.IsEnum || IsConstant(field))
                     AddMember(field);
 
             // A struct's instance fields decide what it is - unmanaged or not, its size, an inline array -
