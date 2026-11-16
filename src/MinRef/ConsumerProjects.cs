@@ -64,7 +64,7 @@ namespace MinRef
             var result = MSBuild.Dotnet(args);
             if (result.Code != 0) return;   // only a help for reading attributes; the build itself succeeded
 
-            consumer.SearchDirectories = MSBuild.Items(JsonDocument.Parse(result.Output).RootElement, "ReferencePath")
+            consumer.SearchDirectories = MSBuild.Items(JsonDocument.Parse(result.Stdout).RootElement, "ReferencePath")
                 .Select(i => Path.GetDirectoryName(MSBuild.Metadata(i, "FullPath")))
                 .Where(d => !string.IsNullOrEmpty(d))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -100,7 +100,7 @@ namespace MinRef
 
             var result = MSBuild.Dotnet(args);
             if (result.Code != 0) throw new InvalidOperationException($"could not evaluate {project}:\n{result.Output}");
-            return JsonDocument.Parse(result.Output).RootElement;
+            return JsonDocument.Parse(result.Stdout).RootElement;
         }
 
         /// <summary>
@@ -138,18 +138,20 @@ namespace MinRef
                 var file = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(project), hint));
                 if (!File.Exists(file) || IsPackageCache(file) || RepositoryFiles.IsInside(file, stubs)) continue;
 
-                string assembly;
-                try { using (var a = AssemblyDefinition.ReadAssembly(file)) assembly = a.Name.Name; }
+                AssemblyNameReference assembly;
+                try { using (var a = AssemblyDefinition.ReadAssembly(file)) assembly = AssemblyNameReference.Parse(a.Name.FullName); }
                 catch (BadImageFormatException) { continue; }
-                if (IsFramework(assembly)) continue;
+                if (IsFramework(assembly.Name)) continue;
 
                 consumer.References.Add(new StubbedReference
                 {
                     Identity = identity,
-                    Assembly = assembly,
+                    Assembly = assembly.Name,
+                    Version = assembly.Version,
                     Probe = Probe(root, stubs, file, WrittenHintPath(project, identity)),
                     IsPath = isPath,
-                    Project = Path.GetFileNameWithoutExtension(project),
+                    Project = RepositoryFiles.Relative(stubs, project),
+                    Framework = multi ? framework : null,
                     Metadata = PropsWriter.CarriedMetadata
                         .Select(name => (name, value: MSBuild.Metadata(item, name)))
                         .Where(m => m.value.Length > 0)

@@ -10,6 +10,9 @@ For each (target framework, C# version) entry below:
      verifies the two (references, attributes and every method body),
   4. rebuild a copy with lib/ gone, as CI would, and verify that against the real build too.
 
+Plus "two-versions": one repository whose two consumers build against two versions of FeatureLib
+(a project per SDK release, as CAD plugins do). Each must get its own version's stub.
+
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
 """
@@ -44,7 +47,7 @@ CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
     <NoWarn>$(NoWarn);CS0067;CS0168;CS0219;CS8321</NoWarn>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="FeatureLib" HintPath="lib\\FeatureLib.dll" Private="false" />
+    <Reference Include="FeatureLib" HintPath="{hint}" Private="false" />
   </ItemGroup>
   <ItemGroup>
 {removes}
@@ -79,38 +82,83 @@ def entry(work, name, tfm, lang, level, runtime):
     lib_src, repo, ci = (os.path.join(base, x) for x in ("featurelib", "repo", "ci"))
 
     # 1. the dependency, built in its own copy so no two entries share obj/
-    shutil.copytree(os.path.join(TESTS, "FeatureLib"), lib_src, ignore=shutil.ignore_patterns("bin", "obj"))
-    project = os.path.join(lib_src, "FeatureLib.csproj")
+    build_lib(lib_src, tfm, lang, level, runtime, "1.2.3.4", os.path.join(repo, "lib"))
+
+    # 2. the consumer repository
+    write_consumer(repo, tfm, lang, level, runtime, "lib\\FeatureLib.dll")
+
+    # 3. init: builds, generates, builds against the stubs alone, verifies
+    init(repo)
+
+    # 4. CI: the committed tree without the real DLL
+    return ci_verify(repo, ci, [("Consumer.csproj", tfm)])
+
+
+def two_versions(work):
+    """Consumer A builds against FeatureLib 1.0 (C# 7.3 features), B against 2.0 (C# 8 ones as well)."""
+    base = os.path.join(work, "two-versions")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+
+    for tag, level in (("v1", 7), ("v2", 8)):
+        build_lib(os.path.join(base, "featurelib-" + tag), "netstandard2.1", "8.0", level, "modern",
+                  tag[1] + ".0.0.0", os.path.join(repo, "lib", tag))
+    write_consumer(os.path.join(repo, "A"), "netstandard2.1", "8.0", 7, "modern", "..\\lib\\v1\\FeatureLib.dll")
+    write_consumer(os.path.join(repo, "B"), "netstandard2.1", "8.0", 8, "modern", "..\\lib\\v2\\FeatureLib.dll")
+
+    init(repo)
+    stubs = sorted(f for f in os.listdir(os.path.join(repo, "Stubs")) if f.endswith(".dll"))
+    if stubs != ["FeatureLib.1.0.0.0.dll", "FeatureLib.2.0.0.0.dll"]:
+        raise Failure("expected one stub per version", "Stubs/: " + ", ".join(stubs))
+
+    return ci_verify(repo, ci, [(os.path.join("A", "Consumer.csproj"), "netstandard2.1"),
+                                (os.path.join("B", "Consumer.csproj"), "netstandard2.1")])
+
+
+# ----- steps -----
+
+def build_lib(source, tfm, lang, level, runtime, version, output):
+    shutil.copytree(os.path.join(TESTS, "FeatureLib"), source, ignore=shutil.ignore_patterns("bin", "obj"))
+    project = os.path.join(source, "FeatureLib.csproj")
     with open(project, encoding="utf-8") as f:
         text = f.read()
     # Written into the copy rather than passed as -p: a global TargetFramework confuses implicit restore.
     text = text.replace("<TargetFramework>netstandard2.0</TargetFramework>", f"<TargetFramework>{tfm}</TargetFramework>")
     text = text.replace("<FeatureLevel>7</FeatureLevel>", f"<FeatureLevel>{level}</FeatureLevel><LangVersion>{lang}</LangVersion>")
     text = text.replace("<Runtime>modern</Runtime>", f"<Runtime>{runtime}</Runtime>")
+    text = text.replace("<AssemblyVersion>1.2.3.4</AssemblyVersion>", f"<AssemblyVersion>{version}</AssemblyVersion>")
     with open(project, "w", encoding="utf-8") as f:
         f.write(text)
-    run(["dotnet", "build", project, "-c", "Release", "-nologo", "-v", "q", "-o", os.path.join(repo, "lib")])
+    run(["dotnet", "build", project, "-c", "Release", "-nologo", "-v", "q", "-o", output])
 
-    # 2. the consumer repository
-    shutil.copytree(os.path.join(TESTS, "Consumer"), repo, dirs_exist_ok=True, ignore=shutil.ignore_patterns("bin", "obj"))
+
+def write_consumer(directory, tfm, lang, level, runtime, hint):
+    shutil.copytree(os.path.join(TESTS, "Consumer"), directory, dirs_exist_ok=True, ignore=shutil.ignore_patterns("bin", "obj"))
     removes = "\n".join(f'    <Compile Remove="V{v}/**" />' for v in range(level + 1, 15))
-    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
-        f.write(CONSUMER.format(tfm=tfm, lang=lang, removes=removes, runtime=runtime))
+    with open(os.path.join(directory, "Consumer.csproj"), "w", encoding="utf-8") as f:
+        f.write(CONSUMER.format(tfm=tfm, lang=lang, removes=removes, runtime=runtime, hint=hint))
 
-    # 3. init: builds, generates, builds against the stubs alone, verifies
+
+def init(repo):
+    """Builds, generates, builds against the stubs alone and verifies."""
     code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
     if code != 0:
         raise Failure("init failed", out)
 
-    # 4. CI: the committed tree without the real DLL
+
+def ci_verify(repo, ci, projects):
+    """The committed tree without the real DLLs, built as CI would, verified against the real builds."""
     shutil.copytree(repo, ci, ignore=shutil.ignore_patterns("bin", "obj", "lib"))
-    run(["dotnet", "build", os.path.join(ci, "Consumer.csproj"), "-c", "Release", "-nologo", "-v", "q",
-         "-p:MinRefAutoRegenerate=false"])
-    built = lambda r: os.path.join(r, "bin", "Release", tfm, "Consumer.dll")
-    code, out = run(["dotnet", MINREF, "verify", built(repo), built(ci)], check=False)
-    if code != 0:
-        raise Failure("CI build differs", out)
-    return out.strip().splitlines()[-1]
+    last = None
+    for project, tfm in projects:
+        run(["dotnet", "build", os.path.join(ci, project), "-c", "Release", "-nologo", "-v", "q",
+             "-p:MinRefAutoRegenerate=false"])
+        built = lambda r: os.path.join(r, os.path.dirname(project), "bin", "Release", tfm, "Consumer.dll")
+        code, out = run(["dotnet", MINREF, "verify", built(repo), built(ci)], check=False)
+        if code != 0:
+            raise Failure(f"CI build of {project} differs", out)
+        last = out.strip().splitlines()[-1]
+    return last
 
 
 def main():
@@ -119,12 +167,14 @@ def main():
     work = os.path.join(tempfile.gettempdir(), "minref-tests")
     print(f"work directory: {work}", flush=True)
 
+    jobs = [(e[0], lambda e=e: entry(work, *e)) for e in ENTRIES] + [("two-versions", lambda: two_versions(work))]
+
     failed = []
-    for name, tfm, lang, level, runtime in ENTRIES:
+    for name, job in jobs:
         if wanted and name not in wanted:
             continue
         try:
-            print(f"PASS {name}: {entry(work, name, tfm, lang, level, runtime)}", flush=True)
+            print(f"PASS {name}: {job()}", flush=True)
         except Failure as failure:
             failed.append(name)
             print(f"FAIL {name}: {failure}", flush=True)

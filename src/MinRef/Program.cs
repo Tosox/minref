@@ -161,10 +161,11 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
             Directory.CreateDirectory(options.OutputDirectory);
 
             var written = new List<string>();
-            foreach (var assembly in surface.Types.Select(t => t.Module.Assembly).Distinct().OrderBy(a => a.Name.Name, StringComparer.Ordinal))
+            foreach (var assembly in surface.Types.Select(t => t.Module.Assembly).Distinct().OrderBy(a => a.Name.Name, StringComparer.Ordinal).ThenBy(a => a.Name.Version))
             {
-                WriteStub(assembly, surface, options.OutputDirectory);
-                written.Add(assembly.Name.Name);
+                var file = StubName(assembly.Name, resolver.Assemblies[assembly.Name.Name].Count > 1);
+                WriteStub(assembly, surface, options.OutputDirectory, file);
+                written.Add(file);
             }
 
             RemoveStaleStubs(options.OutputDirectory, written);
@@ -175,18 +176,25 @@ Exit codes: 0 success, 1 verification failed, 2 bad usage.";
             return 0;
         }
 
-        private static void WriteStub(AssemblyDefinition assembly, Surface surface, string output)
+        /// <summary>
+        /// The stub's file name without extension: the assembly name, or - when the references hold more
+        /// than one version of it, a project per SDK release - name and version, so neither overwrites the
+        /// other. The file name is free: what the compiler reads is the name inside.
+        /// </summary>
+        public static string StubName(AssemblyNameReference assembly, bool versioned) =>
+            versioned ? $"{assembly.Name}.{assembly.Version}" : assembly.Name;
+
+        private static void WriteStub(AssemblyDefinition assembly, Surface surface, string output, string file)
         {
-            var name = assembly.Name.Name;
             var types = surface.Types.Count(t => t.Module.Assembly == assembly);
             var members = surface.Members.Count(m => m.DeclaringType.Module.Assembly == assembly);
 
-            var path = Path.Combine(output, name + ".dll");
+            var path = Path.Combine(output, file + ".dll");
             AssemblyTrimmer.Write(assembly, surface, path);
-            RepositoryFiles.WriteIfChanged(Path.Combine(output, name + ListingExtension), AssemblyTrimmer.Listing(assembly));
+            RepositoryFiles.WriteIfChanged(Path.Combine(output, file + ListingExtension), AssemblyTrimmer.Listing(assembly));
 
             var size = new FileInfo(path).Length / 1024.0;
-            Console.WriteLine($"  {name,-32} {types,5} types {members,6} members {size,8:F1} KB");
+            Console.WriteLine($"  {file,-32} {types,5} types {members,6} members {size,8:F1} KB");
         }
 
         /// <summary>

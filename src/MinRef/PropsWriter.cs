@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security;
@@ -11,8 +12,9 @@ namespace MinRef
         /// <summary>The Reference item's Include: an assembly name, or the file's path.</summary>
         public string Identity;
 
-        /// <summary>The assembly name - and so the stub's file name.</summary>
+        /// <summary>The assembly name and version inside the file.</summary>
         public string Assembly;
+        public Version Version;
 
         /// <summary>Full path of the real assembly on this machine.</summary>
         public string File;
@@ -23,12 +25,17 @@ namespace MinRef
         /// <summary>The Include is a path (`..\lib\*.dll`): it cannot be repointed, only replaced.</summary>
         public bool IsPath;
 
-        /// <summary>For a replaced reference: the project it is replaced in, and the metadata it carried.</summary>
+        /// <summary>The project it is referenced from - its path relative to the stubs - and the metadata it carried.</summary>
         public string Project;
         public Dictionary<string, string> Metadata = new Dictionary<string, string>();
 
-        /// <summary>Nothing in it is used, so no stub was written: in stub mode the reference is dropped.</summary>
-        public bool Unused;
+        /// <summary>The target framework, when the project builds several: each may reference another version.</summary>
+        public string Framework;
+
+        /// <summary>The stub's file name without extension; null when nothing in it is used, so no stub was written.</summary>
+        public string Stub;
+
+        public bool Unused => Stub == null;
     }
 
     /// <summary>
@@ -55,6 +62,8 @@ namespace MinRef
             sb.AppendLine("  <!-- Every real assembly on disk: build against them, exactly as before. Any one missing: the stubs. -->");
             sb.AppendLine("  <PropertyGroup>");
             sb.AppendLine($"    <MinRefUseReal Condition=\"'$(MinRefUseReal)' == '' And {Escape(string.Join(" And ", probes))}\">true</MinRefUseReal>");
+            sb.AppendLine("    <!-- This project, relative to this file: what the per-project entries below compare. -->");
+            sb.AppendLine("    <_MinRefProject>$([MSBuild]::MakeRelative('$(MSBuildThisFileDirectory)', '$(MSBuildProjectFullPath)').Replace('\\', '/'))</_MinRefProject>");
             sb.AppendLine("  </PropertyGroup>");
             sb.AppendLine();
 
@@ -69,17 +78,19 @@ namespace MinRef
                 sb.AppendLine($"    <Content Remove=\"{Escape(probe)}\" />");
             }
 
-            foreach (var reference in references.Where(r => !r.IsPath && !r.Unused))
-                sb.AppendLine($"    <Reference Update=\"{Escape(reference.Identity)}\" HintPath=\"{Stub(reference)}\" Private=\"false\" />");
-
-            // Referenced but unused (RevitAPIMacros in The Building Coder): there is no stub to point at, and
-            // a reference left pointing at nothing is warning MSB3245 - an error under TreatWarningsAsErrors.
-            foreach (var reference in references.Where(r => !r.IsPath && r.Unused))
-                sb.AppendLine($"    <Reference Remove=\"{Escape(reference.Identity)}\" />");
+            // By name: one entry for every project - unless the projects reference different versions of it
+            // (an SDK release per project), when each project, and each of its frameworks, gets its own.
+            foreach (var group in references.Where(r => !r.IsPath).GroupBy(r => r.Identity, StringComparer.OrdinalIgnoreCase))
+            {
+                if (group.Select(r => r.Stub).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1)
+                    sb.AppendLine(Repoint(group.First(), ""));
+                else
+                    foreach (var reference in group) sb.AppendLine(Repoint(reference, " " + Scope(reference)));
+            }
 
             foreach (var reference in references.Where(r => r.IsPath))
             {
-                var project = $"Condition=\"'$(MSBuildProjectName)' == '{Escape(reference.Project)}'\"";
+                var project = Scope(reference);
                 var metadata = string.Concat(reference.Metadata.Select(m => $" {m.Key}=\"{Escape(m.Value)}\""));
 
                 sb.AppendLine($"    <Reference Remove=\"{Escape(reference.Identity)}\" {project} />");
@@ -98,7 +109,28 @@ namespace MinRef
             return sb.ToString();
         }
 
-        private static string Stub(StubbedReference reference) => $"$(MSBuildThisFileDirectory){Escape(reference.Assembly)}.dll";
+        /// <summary>
+        /// A reference by name, pointed at its stub. Referenced but unused (RevitAPIMacros in The Building
+        /// Coder), there is no stub to point at, and a reference left pointing at nothing is warning
+        /// MSB3245 - an error under TreatWarningsAsErrors - so it is removed.
+        /// </summary>
+        private static string Repoint(StubbedReference reference, string condition) =>
+            reference.Unused
+                ? $"    <Reference Remove=\"{Escape(reference.Identity)}\"{condition} />"
+                : $"    <Reference Update=\"{Escape(reference.Identity)}\" HintPath=\"{Stub(reference)}\" Private=\"false\"{condition} />";
+
+        /// <summary>
+        /// One project, by its full path: names repeat (two Consumer.csproj in one repository gave both the
+        /// same stub). Relative to this file, so it holds on every clone.
+        /// </summary>
+        private static string Scope(StubbedReference reference)
+        {
+            var condition = $"'$(_MinRefProject)' == '{Escape(reference.Project)}'";
+            if (reference.Framework != null) condition += $" And '$(TargetFramework)' == '{Escape(reference.Framework)}'";
+            return $"Condition=\"{condition}\"";
+        }
+
+        private static string Stub(StubbedReference reference) => $"$(MSBuildThisFileDirectory){Escape(reference.Stub)}.dll";
 
         private static string Escape(string text) => SecurityElement.Escape(text);
     }

@@ -19,6 +19,10 @@ namespace MinRef
         /// </summary>
         public const string ProjectOption = "--project";
 
+        /// <summary>Every language that compiles to IL MinRef can read - VB was skipped silently (the Revit SDK samples).</summary>
+        private static readonly HashSet<string> ProjectExtensions =
+            new HashSet<string>(new[] { ".csproj", ".vbproj", ".fsproj" }, StringComparer.OrdinalIgnoreCase);
+
         // ----- init -----
 
         public static int Run(List<string> args)
@@ -35,7 +39,8 @@ namespace MinRef
 
             var projects = named.Count > 0
                 ? named
-                : Directory.EnumerateFiles(root, "*.csproj", SearchOption.AllDirectories)
+                : Directory.EnumerateFiles(root, "*.*proj", SearchOption.AllDirectories)
+                    .Where(p => ProjectExtensions.Contains(Path.GetExtension(p)))
                     .Where(p => !RepositoryFiles.IsBuildOutput(root, p) && !RepositoryFiles.IsInside(p, stubs))
                     .ToList();
 
@@ -291,14 +296,21 @@ namespace MinRef
             var code = Program.Generate(generate, saveArgs: false);
             if (code != 0) return code;
 
-            // The props: one entry per reference by name, one per project for a reference by path.
+            // The props: one entry per reference per project and framework; PropsWriter merges those that
+            // agree. Each points at the stub written for its version - versioned or not, whichever exists.
             var entries = references
-                .GroupBy(r => r.IsPath ? r.Identity + "|" + r.Project : r.Identity, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(r => r.Identity + "|" + r.Project + "|" + r.Framework, StringComparer.OrdinalIgnoreCase)
                 .Select(g => g.First())
                 .OrderBy(r => r.Identity, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(r => r.Project, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(r => r.Framework, StringComparer.OrdinalIgnoreCase)
                 .ToList();
             foreach (var entry in entries)
-                entry.Unused = !File.Exists(Path.Combine(stubs, entry.Assembly + Program.ListingExtension));
+            {
+                var name = new Mono.Cecil.AssemblyNameReference(entry.Assembly, entry.Version);
+                entry.Stub = new[] { Program.StubName(name, true), Program.StubName(name, false) }
+                    .FirstOrDefault(stub => File.Exists(Path.Combine(stubs, stub + Program.ListingExtension)));
+            }
             RepositoryFiles.WriteIfChanged(Path.Combine(stubs, Program.PropsFile), PropsWriter.Write(entries));
 
             // How to regenerate: the options, and the projects to re-ask - never this machine's paths.

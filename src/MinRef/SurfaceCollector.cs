@@ -19,7 +19,7 @@ namespace MinRef
     {
         private readonly GenerateOptions _options;
         private readonly HashSet<string> _targets;
-        private readonly IReadOnlyDictionary<string, AssemblyDefinition> _assemblies;
+        private readonly IReadOnlyDictionary<string, List<AssemblyDefinition>> _assemblies;
 
         private readonly Surface _surface = new Surface();
         private readonly Queue<TypeDefinition> _typeQueue = new Queue<TypeDefinition>();
@@ -33,7 +33,7 @@ namespace MinRef
         private readonly HashSet<TypeDefinition> _inherited = new HashSet<TypeDefinition>();
 
         public SurfaceCollector(GenerateOptions options, HashSet<string> targets,
-                                IReadOnlyDictionary<string, AssemblyDefinition> assemblies)
+                                IReadOnlyDictionary<string, List<AssemblyDefinition>> assemblies)
         {
             _options = options;
             _targets = targets;
@@ -207,7 +207,7 @@ namespace MinRef
         /// </summary>
         private void CollectConstantHolders()
         {
-            foreach (var assembly in _targets.Where(_assemblies.ContainsKey).Select(t => _assemblies[t]))
+            foreach (var assembly in TargetAssemblies())
                 foreach (var type in assembly.MainModule.GetTypes())
                     if (type.IsAbstract && type.IsSealed && IsVisible(type) && type.Fields.Any(f => IsConstant(f) && f.IsPublic))
                         AddType(type);
@@ -219,7 +219,7 @@ namespace MinRef
         /// </summary>
         private void ApplyKeepFile()
         {
-            var assemblies = _targets.Select(t => _assemblies[t]).ToList();
+            var assemblies = TargetAssemblies().ToList();
 
             foreach (var raw in File.ReadAllLines(_options.KeepFile))
             {
@@ -230,15 +230,19 @@ namespace MinRef
                 var typeName = split[0].Trim().Replace('+', '/');
                 var memberName = split.Length > 1 ? split[1].Trim() : null;
 
-                var type = assemblies.Select(a => a.MainModule.GetType(typeName)).FirstOrDefault(t => t != null);
-                if (type == null)
+                // In every version that has it: the keep file names a type, not a release.
+                var types = assemblies.Select(a => a.MainModule.GetType(typeName)).Where(t => t != null).ToList();
+                if (types.Count == 0)
                 {
                     Console.Error.WriteLine($"warning: keep entry not found: {line}");
                     continue;
                 }
 
-                if (memberName == null) AddType(type);
-                else AddNamedMembers(type, memberName);
+                foreach (var type in types)
+                {
+                    if (memberName == null) AddType(type);
+                    else AddNamedMembers(type, memberName);
+                }
             }
         }
 
@@ -481,6 +485,10 @@ namespace MinRef
             }
             catch (AssemblyResolutionException) { return null; }
         }
+
+        /// <summary>Every version of every target assembly.</summary>
+        private IEnumerable<AssemblyDefinition> TargetAssemblies() =>
+            _targets.Where(_assemblies.ContainsKey).SelectMany(t => _assemblies[t]);
 
         private bool IsTarget(TypeDefinition type) => type != null && _targets.Contains(type.AssemblyName());
 

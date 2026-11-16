@@ -32,7 +32,8 @@ dotnet minref init
 
 It asks MSBuild what each project references, so it does not matter where those files live or how
 the paths are written (`lib\Foo.dll`, `C:\Games\X\Managed\Foo.dll`, `$(GameDir)\Managed\Foo.dll`).
-Then it:
+C#, Visual Basic and F# projects are all read, and a project that only builds inside its solution
+(importing through `$(SolutionDir)`) is evaluated the way the solution would. Then it:
 
 1. builds your projects against the real assemblies, in Release and in Debug,
 2. writes a trimmed copy of every assembly referenced that way to `Stubs/`, covering what either
@@ -96,6 +97,10 @@ Everything else about what is left stays exactly as it was - attributes, constan
 values, base types, access modifiers, the strong-name key - so your compiler sees what it saw
 before, minus what it never used. The `.api.txt` beside it lists every kept type and member, so a
 change in what you use shows up as a readable diff in review.
+
+When your projects build against more than one version of an assembly - a project per SDK release,
+`AcDbMgd` 24.3 for AutoCAD 2024 next to 25.0 for 2025 - each version gets its own stub,
+`AcDbMgd.24.3.0.0.dll` and `AcDbMgd.25.0.0.0.dll`, and each project is pointed at its own.
 
 ## Use
 
@@ -198,7 +203,8 @@ arrays, `params` collections...) and a consumer using each one, built at seven f
 version pairs - `net472` and `netstandard2.0` on C# 7.3 up to `net10.0` on C# 14, plus
 `netstandard2.1` with the newest C# and polyfilled attributes, as game mods usually are. Each pair
 goes through `init` and a build without the real assembly, and must `verify` identical, method
-bodies included. It runs in CI on every push and needs only the .NET 10 SDK and Python 3.
+bodies included. One more scenario puts two consumers in one repository, each built against its own
+version of the library, and checks each gets its own version's stub. It runs in CI on every push and needs only the .NET 10 SDK and Python 3.
 
 ## What you give up
 
