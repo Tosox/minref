@@ -104,21 +104,44 @@ namespace MinRef
             new[] { ".xml", ".pdb", ".mdb" }.Contains(Path.GetExtension(file).ToLowerInvariant()) &&
             (untracked.Contains(Path.ChangeExtension(file, ".dll")) || untracked.Contains(Path.ChangeExtension(file, ".exe")));
 
-        public static void AddToGitignore(string path, IReadOnlyCollection<string> lines)
+        private const string GitignoreHeader = "# Real reference assemblies - builds without them use Stubs/ (MinRef)";
+
+        /// <summary>
+        /// MinRef's block in .gitignore - its header and the lines under it, up to a blank line - written
+        /// whole, so a rerun of init (with --exclude, say) takes back what an earlier run ignored. Lines
+        /// outside it are the user's and never touched; one already ignored there is not repeated.
+        /// </summary>
+        public static void SetGitignoreBlock(string path, IReadOnlyCollection<string> lines)
         {
-            var existing = File.Exists(path) ? File.ReadAllText(path) : "";
-            var present = new HashSet<string>(existing.Split('\n').Select(l => l.Trim()));
+            var text = File.Exists(path) ? File.ReadAllText(path) : "";
+            var newline = text.Contains("\r\n") ? "\r\n" : "\n";
+            var all = text.Length == 0 ? new List<string>() : text.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+            if (all.Count > 0 && all[all.Count - 1].Length == 0) all.RemoveAt(all.Count - 1);
 
-            var missing = lines.Where(l => !present.Contains(l)).ToList();
-            if (missing.Count == 0) return;
+            // Take out the old block, remembering where it was.
+            var start = all.FindIndex(l => l.Trim() == GitignoreHeader);
+            var old = new List<string>();
+            if (start >= 0)
+            {
+                var end = start + 1;
+                while (end < all.Count && all[end].Trim().Length > 0) end++;
+                old = all.GetRange(start + 1, end - start - 1);
+                all.RemoveRange(start, end - start);
+            }
+            else
+            {
+                start = all.Count;
+                if (start > 0 && all[start - 1].Trim().Length > 0) { all.Add(""); start++; }
+            }
 
-            var sb = new StringBuilder();
-            if (existing.Length > 0 && !existing.EndsWith("\n")) sb.AppendLine();
-            sb.AppendLine("# Real reference assemblies - builds without them use Stubs/ (MinRef)");
-            foreach (var line in missing) sb.AppendLine(line);
+            var theirs = new HashSet<string>(all.Select(l => l.Trim()));
+            var block = lines.Where(l => !theirs.Contains(l)).Distinct().ToList();
+            if (block.Count > 0) all.InsertRange(start, new[] { GitignoreHeader }.Concat(block));
 
-            File.AppendAllText(path, sb.ToString());
-            foreach (var line in missing) Console.WriteLine($"gitignored {line}");
+            WriteIfChanged(path, string.Concat(all.Select(l => l + newline)));
+
+            foreach (var line in block.Except(old)) Console.WriteLine($"gitignored {line}");
+            foreach (var line in old.Except(block)) Console.WriteLine($"no longer gitignored {line}");
         }
 
         // ----- paths -----

@@ -31,6 +31,13 @@ namespace MinRef
         /// without it no longer built.
         /// </summary>
         public HashSet<string> Shipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// References the real build copies into its output (Private is not false). Against the stubs
+        /// nothing is copied - a stub must never ship - so a plugin bundling its libraries this way
+        /// (keepassrpc: Jayrock, Fleck2) would lose them from a CI build without a word.
+        /// </summary>
+        public HashSet<string> CopyLocal = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -41,14 +48,18 @@ namespace MinRef
     internal static class ConsumerProjects
     {
         /// <summary>Every project at every target framework, keeping only those with something to stub.</summary>
-        public static List<Consumer> Discover(IEnumerable<string> projects, string stubs, ICollection<string> targets)
+        /// <param name="excluded">Assemblies never stubbed (--exclude): they stay ordinary, committed references.</param>
+        public static List<Consumer> Discover(IEnumerable<string> projects, string stubs, ICollection<string> targets,
+                                              ICollection<string> excluded)
         {
             var root = RepositoryFiles.RepositoryRoot(stubs);
             var consumers = projects.SelectMany(p => Evaluate(root, stubs, p, targets)).ToList();
 
-            if (targets.Count > 0)
-                foreach (var consumer in consumers)
-                    consumer.References.RemoveAll(r => !targets.Contains(r.Assembly));
+            foreach (var consumer in consumers)
+            {
+                if (targets.Count > 0) consumer.References.RemoveAll(r => !targets.Contains(r.Assembly));
+                consumer.References.RemoveAll(r => excluded.Contains(r.Assembly));
+            }
 
             // A project with nothing to stub at one framework may still need the stubs at another.
             var used = new HashSet<string>(consumers.Where(c => c.References.Count > 0).Select(c => c.Project));
@@ -64,18 +75,23 @@ namespace MinRef
             var args = new List<string>
             {
                 "msbuild", consumer.Project, "-p:Configuration=Release", "-t:ResolveReferences",
-                "-p:BuildProjectReferences=false", "-getItem:ReferencePath", "-getProperty:TargetPath"
+                "-p:BuildProjectReferences=false", "-getItem:ReferencePath", "-getItem:ReferenceCopyLocalPaths",
+                "-getProperty:TargetPath"
             };
             if (consumer.MultiTargeted) args.Add("-p:TargetFramework=" + consumer.Framework);
 
             var result = MSBuild.Dotnet(args);
             if (result.Code != 0) return;   // only a help for reading attributes; the build itself succeeded
 
-            consumer.SearchDirectories = MSBuild.Items(JsonDocument.Parse(result.Stdout).RootElement, "ReferencePath")
+            var json = JsonDocument.Parse(result.Stdout).RootElement;
+            consumer.SearchDirectories = MSBuild.Items(json, "ReferencePath")
                 .Select(i => Path.GetDirectoryName(MSBuild.Metadata(i, "FullPath")))
                 .Where(d => !string.IsNullOrEmpty(d))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
+
+            foreach (var full in MSBuild.Items(json, "ReferenceCopyLocalPaths").Select(i => MSBuild.Metadata(i, "FullPath")))
+                if (full.Length > 0) consumer.CopyLocal.Add(Path.GetFullPath(full));
         }
 
         // ----- evaluation -----

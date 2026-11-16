@@ -32,7 +32,8 @@ one import of Stubs/MinRef.props to each project, gitignores reference folders i
 repository, and proves the switch by building against the stubs alone and verifying. After
 that, a build uses the real assemblies when they are on disk and the stubs when they are not,
 and every local Release build refreshes the stubs. Regenerate refreshes them by hand. Init
-takes --out (default Stubs), --project <csproj> (repeatable; only these projects) and the
+takes --out (default Stubs), --project <csproj> (repeatable; only these projects),
+--exclude <assembly> (repeatable; never stubbed - a library your release ships, say) and the
 --target, --keep and --no-nameof-scan options below.
 
 Generate is the underlying step: it reads your COMPILED assemblies to find what they use, and

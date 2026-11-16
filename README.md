@@ -68,8 +68,15 @@ and `System.*` carry the same), not by name, so a vendor's `Microsoft.Office.Int
 `Microsoft.Web.WebView2.Core.dll` is stubbed like any other. `--target` stubs one regardless.
 
 `init` takes `--out` for a different stubs directory, `--project <csproj>` (repeatable) to switch
-only some projects - for instance when another one cannot build on this machine - and the
+only some projects - for instance when another one cannot build on this machine -
+`--exclude <assembly>` (repeatable) for a reference that must stay real and committed, and the
 `--target`, `--keep` and `--no-nameof-scan` options below.
+
+A stub is never copied into your build output. A reference the real build copies there (its
+`Private` is not `false`) is fine when a host provides it at run time - a game, KeePass - and
+missing from a CI build's output when your release bundles it. `init` lists such references: set
+`Private=false` on what the host provides, `--exclude` what you ship. Rerunning `init` with
+`--exclude` also takes those files back out of the `.gitignore` block it wrote.
 
 What `init` handles, because real projects do all of it: SDK-style and old-style (non-SDK)
 projects, multi-targeting, `HintPath`s written directly, through `$(Properties)` or in

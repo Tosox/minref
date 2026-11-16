@@ -46,7 +46,7 @@ namespace MinRef
 
             // What they reference.
             var options = Without(Without(args, "--out"), ProjectOption);
-            var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options));
+            var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options), Excluded(options));
             if (consumers.Count == 0)
             {
                 var inTargets = ConsumerProjects.ReferencesInTargets(projects);
@@ -90,12 +90,13 @@ namespace MinRef
                 var shipped = new HashSet<string>(consumers.SelectMany(c => c.Shipped), StringComparer.OrdinalIgnoreCase);
                 var files = consumers.SelectMany(c => c.References).Select(r => r.File).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 var untracked = RepositoryFiles.IgnoredPaths(root, files.Where(f => !shipped.Contains(f))).ToList();
-                RepositoryFiles.AddToGitignore(Path.Combine(root, ".gitignore"), untracked);
+                RepositoryFiles.SetGitignoreBlock(Path.Combine(root, ".gitignore"), untracked);
 
                 // Prove it.
                 if (!ProveStubBuild(consumers, OptionValue(options, "--keep"))) return 1;
 
                 PrintNextSteps(untracked, files.Where(shipped.Contains).Select(f => RepositoryFiles.Relative(root, f)).ToList());
+                WarnCopyLocal(consumers, shipped);
                 return 0;
             }
             finally
@@ -195,6 +196,30 @@ namespace MinRef
                 : "       Put them in a file, minref.keep say, and rerun: dotnet minref init --keep minref.keep");
         }
 
+        /// <summary>
+        /// The one difference a stub build has from the real one besides the stubs themselves: the real build
+        /// copies a reference into its output unless Private is false, a stub build copies nothing. Fine for
+        /// what a host provides at run time (a game, KeePass) - a loss for a library the release bundles. Only
+        /// the user knows which, so it is said here rather than guessed.
+        /// </summary>
+        private static void WarnCopyLocal(List<Consumer> consumers, HashSet<string> shipped)
+        {
+            var copied = consumers.SelectMany(c => c.References.Where(r => c.CopyLocal.Contains(r.File) && !shipped.Contains(r.File)))
+                .Select(r => r.Assembly)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(a => a, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (copied.Count == 0) return;
+
+            Console.Error.WriteLine();
+            Console.Error.WriteLine("warning: the real build copies these into its output (their Private is not false); a build against");
+            Console.Error.WriteLine("         the stubs - CI - will not:");
+            Console.Error.WriteLine("           " + string.Join(", ", copied));
+            Console.Error.WriteLine("         Provided at run time (by a game or host)? Set Private=false on them and this goes away.");
+            Console.Error.WriteLine("         Shipped with your release? Keep them out of the stubs, and committed:");
+            Console.Error.WriteLine("           dotnet minref init " + string.Join(" ", copied.Select(a => "--exclude " + a)));
+        }
+
         private static void PrintNextSteps(List<string> untracked, List<string> shipped)
         {
             Console.WriteLine("Done - the stub build matches the real one. Commit Stubs/ and the project changes.");
@@ -234,7 +259,7 @@ namespace MinRef
             var projects = Values(saved, ProjectOption).Select(Path.GetFullPath).ToList();
             var options = Without(saved, ProjectOption);
 
-            var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options));
+            var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options), Excluded(options));
             if (consumers.Count == 0)
             {
                 Console.WriteLine("no real assemblies on disk - nothing to regenerate from");
@@ -319,7 +344,7 @@ namespace MinRef
             var referenceDirectories = references.Select(r => Path.GetDirectoryName(r.File)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
             // generate: the real assemblies, where else to resolve from, what to trim, and the consumers.
-            var generate = new List<string>(options) { "--out", stubs };
+            var generate = new List<string>(Without(options, "--exclude")) { "--out", stubs };
 
             foreach (var directory in referenceDirectories)
                 generate.AddRange(new[] { "--refs", directory });
@@ -373,6 +398,10 @@ namespace MinRef
 
         private static HashSet<string> Targets(List<string> options) =>
             new HashSet<string>(Values(options, "--target"), StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>--exclude: init's own option, saved for regenerate, never passed on to generate.</summary>
+        private static HashSet<string> Excluded(List<string> options) =>
+            new HashSet<string>(Values(options, "--exclude"), StringComparer.OrdinalIgnoreCase);
 
         /// <summary>The path-valued options, re-expressed relative to <paramref name="directory"/> for regenerate.</summary>
         private static List<string> Rebase(List<string> options, string directory)

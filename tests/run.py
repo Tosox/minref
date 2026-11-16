@@ -18,7 +18,8 @@ project using the library. And "vendor-named": the library built as Microsoft.Fe
 assembly no framework provides, like Office interop or WebView2 - must be stubbed all the same. And
 "xaml": a WPF app using a control library only from XAML, which leaves its uses in BAML, not IL. And
 "facade": a library naming a type through a facade's forwarder (Unity's UnityEngine.dll), plus a
-referenced DLL the consumer also embeds, which must stay committed.
+referenced DLL the consumer also embeds, which must stay committed. And "copy-local": a reference
+the release ships by copy - init must warn, and --exclude must keep it real and committed.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -338,6 +339,68 @@ def facade(work):
         raise Failure("CI build differs", out)
     return out.strip().splitlines()[-1]
 
+COPY_LOCAL_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <AssemblyName>Consumer</AssemblyName>
+    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The host provides it at run time. -->
+    <Reference Include="FeatureLib" HintPath="lib\\FeatureLib.dll" Private="false" />
+    <!-- The release ships it: copied into the output. -->
+    <Reference Include="Bundled" HintPath="lib\\Bundled.dll" />
+  </ItemGroup>
+</Project>
+"""
+
+
+def copy_local(work):
+    """A reference the real build copies into its output: init warns, --exclude keeps it real and committed."""
+    base = os.path.join(work, "copy-local")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci, lib = os.path.join(base, "repo"), os.path.join(base, "ci"), os.path.join(base, "repo", "lib")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", lib)
+    bundled = os.path.join(base, "bundled")
+    os.makedirs(bundled)
+    with open(os.path.join(bundled, "Bundled.csproj"), "w", encoding="utf-8") as f:
+        f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup></Project>\n')
+    with open(os.path.join(bundled, "Json.cs"), "w", encoding="utf-8") as f:
+        f.write("namespace Bundled { public static class Json { public static string Write(object o) => \"{}\"; } }\n")
+    run(["dotnet", "build", os.path.join(bundled, "Bundled.csproj"), "-c", "Release", "-nologo", "-v", "q", "-o", lib])
+
+    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
+        f.write(COPY_LOCAL_CONSUMER)
+    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
+        f.write("public static class Uses { public static string Run() => Bundled.Json.Write(new FeatureLib.Derived()); }\n")
+
+    # 1. The warning names the copied one only.
+    code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
+    warning = out.split("warning: the real build copies", 1)[-1] if "warning: the real build copies" in out else ""
+    if code != 0 or "Bundled" not in warning or "FeatureLib" in warning or "--exclude Bundled" not in warning:
+        raise Failure("init did not name the copied reference", out)
+
+    # 2. --exclude: no stub, out of the .gitignore block again, still real in the build.
+    code, out = run(["dotnet", MINREF, "init", "--exclude", "Bundled"], cwd=repo, check=False)
+    with open(os.path.join(repo, ".gitignore"), encoding="utf-8") as f:
+        ignored = f.read()
+    if code != 0 or "Bundled" in ignored or os.path.exists(os.path.join(repo, "Stubs", "Bundled.dll")):
+        raise Failure("--exclude did not keep Bundled real and committed", ignored + out)
+
+    # 3. CI: FeatureLib gone, Bundled committed - and in the output, the real one.
+    shutil.copytree(repo, ci, ignore=shutil.ignore_patterns("bin", "obj"))
+    os.remove(os.path.join(ci, "lib", "FeatureLib.dll"))
+    run(["dotnet", "build", os.path.join(ci, "Consumer.csproj"), "-c", "Release", "-nologo", "-v", "q", "-p:MinRefAutoRegenerate=false"])
+    output = lambda r, name: os.path.join(r, "bin", "Release", "netstandard2.0", name)
+    shipped = output(ci, "Bundled.dll")
+    if not os.path.exists(shipped) or os.path.getsize(shipped) != os.path.getsize(os.path.join(lib, "Bundled.dll")):
+        raise Failure("the CI output lacks the real Bundled.dll", shipped)
+    code, out = run(["dotnet", MINREF, "verify", output(repo, "Consumer.dll"), output(ci, "Consumer.dll")], check=False)
+    if code != 0:
+        raise Failure("CI build differs", out)
+    return out.strip().splitlines()[-1]
+
 
 # ----- steps -----
 
@@ -397,7 +460,8 @@ def main():
                                                                 ("fsharp", lambda: fsharp(work)),
                                                                 ("vendor-named", lambda: vendor_named(work)),
                                                                 ("xaml", lambda: xaml(work)),
-                                                                ("facade", lambda: facade(work))]
+                                                                ("facade", lambda: facade(work)),
+                                                                ("copy-local", lambda: copy_local(work))]
 
     failed = []
     for name, job in jobs:
