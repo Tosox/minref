@@ -34,7 +34,7 @@ namespace MinRef
             var types = new List<TypeDefinition>();
             foreach (var file in assemblies.Distinct(StringComparer.OrdinalIgnoreCase))
             {
-                try { types.AddRange(AssemblyDefinition.ReadAssembly(file).MainModule.GetTypes()); }
+                try { types.AddRange(ReferenceResolver.Read(file).MainModule.GetTypes()); }
                 catch (BadImageFormatException) { }
             }
 

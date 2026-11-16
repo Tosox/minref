@@ -30,7 +30,7 @@ namespace MinRef
             foreach (var path in directories.SelectMany(d => Directory.GetFiles(d, "*.dll").Concat(Directory.GetFiles(d, "*.exe"))))
             {
                 AssemblyDefinition assembly;
-                try { assembly = AssemblyDefinition.ReadAssembly(path, new ReaderParameters { AssemblyResolver = this }); }
+                try { assembly = Read(path, this); }
                 catch (BadImageFormatException) { continue; }   // native DLLs sit beside managed ones
 
                 var name = assembly.Name.Name;
@@ -53,10 +53,19 @@ namespace MinRef
         /// <summary>The version the reference names; failing that the newest, as the one version was before.</summary>
         public override AssemblyDefinition Resolve(AssemblyNameReference name)
         {
-            if (!Assemblies.TryGetValue(name.Name, out var versions)) return base.Resolve(name);
+            if (!Assemblies.TryGetValue(name.Name, out var versions))
+                return base.Resolve(name, new ReaderParameters { AssemblyResolver = this, InMemory = true });
 
             return versions.FirstOrDefault(v => v.Name.Version == name.Version)
                 ?? versions.OrderByDescending(v => v.Name.Version).First();
         }
+
+        /// <summary>
+        /// Into memory, the file closed at once. Held open, a reference that is also a consumer's output
+        /// (the ADN Revit labs reference Lab 1's bin\Debug\IntroCs.dll) locked it, and init's Debug proof
+        /// could not rebuild it (MSB3027, locked by MinRef itself).
+        /// </summary>
+        public static AssemblyDefinition Read(string path, IAssemblyResolver resolver = null) =>
+            AssemblyDefinition.ReadAssembly(path, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
     }
 }

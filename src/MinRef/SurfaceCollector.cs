@@ -85,21 +85,26 @@ namespace MinRef
         /// <summary>
         /// With its portable PDB when there is one: using directives are recorded only there (see
         /// CollectImports). Symbols are a bonus - a missing, mismatched or Windows-format PDB reads without.
+        /// Both are read into memory: a consumer's output can be another's reference, and init rebuilds it
+        /// (ReferenceResolver.Read).
         /// </summary>
         private static ModuleDefinition ReadConsumer(string path, ReaderParameters parameters)
         {
             try
             {
+                var pdb = Path.ChangeExtension(path, ".pdb");
                 return ModuleDefinition.ReadModule(path, new ReaderParameters
                 {
                     AssemblyResolver = parameters.AssemblyResolver,
+                    InMemory = true,
                     ReadSymbols = true,
+                    SymbolStream = File.Exists(pdb) ? new MemoryStream(File.ReadAllBytes(pdb)) : null,
                     SymbolReaderProvider = new DefaultSymbolReaderProvider(throwIfNoSymbol: false),
                 });
             }
             catch (Exception e) when (!(e is AssemblyResolutionException))
             {
-                return ModuleDefinition.ReadModule(path, parameters);
+                return ModuleDefinition.ReadModule(path, new ReaderParameters { AssemblyResolver = parameters.AssemblyResolver, InMemory = true });
             }
         }
 

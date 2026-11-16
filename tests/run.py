@@ -23,7 +23,8 @@ the release ships by copy - init must warn, and --exclude must keep it real and 
 "msbuild": the net472 entry through Visual Studio's MSBuild.exe (init --msbuild vs); SKIP without it.
 And "nopia": a COM interop reference with EmbedInteropTypes, which must never be stubbed. And
 "merged": a library merged into the output (as ILRepack does), which must stay real and committed.
-And "publicizer": Krafs.Publicizer reading private members through versioned stubs.
+And "publicizer": Krafs.Publicizer reading private members through versioned stubs. "vb" builds
+tests/VBConsumer (a .vbproj) against FeatureLib; "alias" an extern alias on a path reference.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -84,6 +85,36 @@ FSHARP = """<Project Sdk="Microsoft.NET.Sdk">
   </ItemGroup>
   <ItemGroup>
     <Reference Include="FeatureLib" HintPath="lib\\FeatureLib.dll" Private="false" />
+  </ItemGroup>
+</Project>
+"""
+
+VBASIC = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>Consumer</AssemblyName>
+    <RootNamespace></RootNamespace>
+    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+    <!-- BC40056/BC40057: a file-level/project-level Imports naming a namespace that does not exist -
+         a stub missing it. -->
+    <WarningsAsErrors>$(WarningsAsErrors);BC40056;BC40057</WarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Import Include="FeatureLib.Unimported" />
+    <Reference Include="FeatureLib" HintPath="lib\\FeatureLib.dll" Private="false" />
+  </ItemGroup>
+</Project>
+"""
+
+# Aliases on a path reference: carried onto the stub by MinRef.props.
+ALIAS_CONSUMER = """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <AssemblyName>Consumer</AssemblyName>
+    <PathMap>$(MSBuildProjectDirectory)=/src</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="lib\\FeatureLib.dll" Aliases="fl" Private="false" />
   </ItemGroup>
 </Project>
 """
@@ -571,6 +602,38 @@ def publicizer(work):
     return ci_verify(repo, ci, [(os.path.join("V1", "Consumer.csproj"), "net472"),
                                 (os.path.join("V2", "Consumer.csproj"), "net472")])
 
+def vb(work):
+    """A VB.NET consumer: init finds .vbproj, and VB compiles the same against the stub."""
+    base = os.path.join(work, "vb")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    shutil.copytree(os.path.join(TESTS, "VBConsumer"), repo, dirs_exist_ok=True, ignore=shutil.ignore_patterns("bin", "obj"))
+    with open(os.path.join(repo, "VBConsumer.vbproj"), "w", encoding="utf-8") as f:
+        f.write(VBASIC)
+
+    init(repo)
+    return ci_verify(repo, ci, [("VBConsumer.vbproj", "net8.0")])
+
+
+def alias(work):
+    """extern alias on a path reference: the stub must carry the alias, or fl:: does not resolve."""
+    base = os.path.join(work, "alias")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    os.makedirs(repo, exist_ok=True)
+    with open(os.path.join(repo, "Consumer.csproj"), "w", encoding="utf-8") as f:
+        f.write(ALIAS_CONSUMER)
+    with open(os.path.join(repo, "Uses.cs"), "w", encoding="utf-8") as f:
+        f.write("extern alias fl;\nusing fl::FeatureLib;\n"
+                "public static class Uses { public static int Run() => new Derived().Abstract() + fl::FeatureLib.Constants.Answer; }\n")
+
+    init(repo)
+    return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
+
 
 # ----- steps -----
 
@@ -635,7 +698,9 @@ def main():
                                                                 ("msbuild", lambda: msbuild(work)),
                                                                 ("nopia", lambda: nopia(work)),
                                                                 ("merged", lambda: merged(work)),
-                                                                ("publicizer", lambda: publicizer(work))]
+                                                                ("publicizer", lambda: publicizer(work)),
+                                                                ("vb", lambda: vb(work)),
+                                                                ("alias", lambda: alias(work))]
 
     failed = []
     for name, job in jobs:
