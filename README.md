@@ -99,3 +99,9 @@ scenarios for publicizers, multiple versions, F#, VB, XAML and more. Needs the .
 [GPL-3.0-or-later](https://github.com/Tosox/minref/blob/master/LICENSE), with an
 [additional permission](https://github.com/Tosox/minref/blob/master/LICENSE-EXCEPTION) for its
 output: what MinRef generates for you is yours to use under any terms.
+
+---
+
+<p align="center">
+  <em>🤖 Built with substantial help from Claude Code · correctness is checked by the <a href="#-tests">test matrix</a></em>
+</p>
