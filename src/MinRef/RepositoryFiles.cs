@@ -159,6 +159,21 @@ namespace MinRef
             Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar)
                 .Any(part => part.Equals("bin", StringComparison.OrdinalIgnoreCase) || part.Equals("obj", StringComparison.OrdinalIgnoreCase));
 
+        /// <summary>
+        /// The git submodule - or nested repository - a path lies in below <paramref name="root"/>, or null. Its
+        /// files belong to another repository: an edit there cannot be committed here (Artisan's PunishLib).
+        /// </summary>
+        public static string SubmoduleOf(string root, string path)
+        {
+            var top = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+            for (var d = Directory.GetParent(Path.GetFullPath(path)); d != null && IsInside(d.FullName, top); d = d.Parent)
+            {
+                if (string.Equals(d.FullName.TrimEnd(Path.DirectorySeparatorChar), top, StringComparison.OrdinalIgnoreCase)) return null;
+                if (File.Exists(Path.Combine(d.FullName, ".git")) || Directory.Exists(Path.Combine(d.FullName, ".git"))) return d.FullName;
+            }
+            return null;
+        }
+
         /// <summary>The nearest directory above the stubs with a .git, else the one holding them.</summary>
         public static string RepositoryRoot(string stubs)
         {

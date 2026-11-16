@@ -30,11 +30,12 @@ tests/VBConsumer (a .vbproj) against FeatureLib; "alias" an extern alias on a pa
 file the Directory.Build.targets imports; "-outside": in a file outside the repository, which init must
 refuse). "library": a library compiled against FeatureLib but not stubbed (a NuGet package), whose
 overload makes the compiler load a FeatureLib type the consumer never names.
+"submodule": a project in a git submodule using the parent's FeatureLib - left alone, with a warning.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
 """
-import os, shutil, subprocess, sys, tempfile
+import os, shutil, stat, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.join(ROOT, "tests")
@@ -738,9 +739,64 @@ def library(work):
 
     init(repo, "--exclude", "Helper")
     with open(os.path.join(repo, "Stubs", "FeatureLib.api.txt"), encoding="utf-8") as f:
-        if "OnlyForOverload" not in f.read():
-            raise Failure("the stub lacks the type Helper's overload names")
+        listing = f.read()
+    if "OnlyForOverload" not in listing:
+        raise Failure("the stub lacks the type Helper's overload names", listing)
     return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
+
+
+def submodule(work):
+    """A project in a git submodule - another repository - compiles against the parent's lib/FeatureLib.dll.
+    init must not edit its files (the parent cannot commit them), must still switch the parent's own
+    project, and must warn that CI can no longer build the submodule once FeatureLib is untracked."""
+    base = os.path.join(work, "submodule")
+    remove_tree(base)
+    repo, shared = os.path.join(base, "repo"), os.path.join(base, "shared-origin")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always"]
+
+    os.makedirs(shared)
+    with open(os.path.join(shared, "Shared.csproj"), "w", encoding="utf-8") as f:
+        f.write('<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>\n'
+                '  <ItemGroup><Reference Include="FeatureLib" HintPath="..\\lib\\FeatureLib.dll" Private="false" /></ItemGroup>\n'
+                '</Project>\n')
+    with open(os.path.join(shared, "Shared.cs"), "w", encoding="utf-8") as f:
+        f.write("public static class Shared { public static int Value() => new FeatureLib.Derived().Abstract(); }\n")
+    run(["git", "init", "-q", shared])
+    run(git + ["-C", shared, "add", "-A"])
+    run(git + ["-C", shared, "commit", "-qm", "shared"])
+
+    os.makedirs(repo)
+    run(["git", "init", "-q", repo])
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    run(git + ["-C", repo, "submodule", "add", "-q", shared, "Shared"])
+    # In its own folder: at the root, the SDK's default items would compile the submodule's sources too.
+    os.makedirs(os.path.join(repo, "Consumer"))
+    with open(os.path.join(repo, "Consumer", "Consumer.csproj"), "w", encoding="utf-8") as f:
+        f.write('<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>\n'
+                '  <ItemGroup>\n    <Reference Include="FeatureLib" HintPath="..\\lib\\FeatureLib.dll" Private="false" />\n'
+                '    <ProjectReference Include="..\\Shared\\Shared.csproj" />\n  </ItemGroup>\n</Project>\n')
+    with open(os.path.join(repo, "Consumer", "Uses.cs"), "w", encoding="utf-8") as f:
+        f.write("public static class Uses { public static int Run() => Shared.Value() + new FeatureLib.Derived().Value; }\n")
+
+    code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
+    if code != 0:
+        raise Failure("init failed", out)
+    # Tracked files only: building leaves bin/ and obj/ there, untracked (it has no .gitignore).
+    _, changed = run(["git", "-C", os.path.join(repo, "Shared"), "status", "--porcelain", "--untracked-files=no"], check=False)
+    if changed.strip():
+        raise Failure("init edited files in the submodule", changed + out)
+    if "Left as they are" not in out or "--exclude FeatureLib" not in out:
+        raise Failure("init did not warn about the submodule needing FeatureLib", out)
+    return [l for l in out.splitlines() if l.startswith("OK:")][-1]
+
+
+def remove_tree(path):
+    """shutil.rmtree, through git's read-only object files (Windows refuses to delete those)."""
+    def writable(function, target, _):
+        os.chmod(target, stat.S_IWRITE)
+        function(target)
+    if os.path.exists(path):
+        shutil.rmtree(path, onerror=writable)
 
 
 def replace_in(path, old, new):
@@ -823,7 +879,8 @@ def main():
                                                                 ("directory-targets", lambda: directory_build(work, "Directory.Build.targets")),
                                                                 ("directory-targets-nested", lambda: directory_build(work, "Directory.Build.targets", True)),
                                                                 ("directory-targets-outside", lambda: directory_targets_outside(work)),
-                                                                ("library", lambda: library(work))]
+                                                                ("library", lambda: library(work)),
+                                                                ("submodule", lambda: submodule(work))]
 
     failed = []
     for name, job in jobs:

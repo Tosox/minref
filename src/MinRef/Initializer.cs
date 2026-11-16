@@ -50,6 +50,15 @@ namespace MinRef
             if (tool != null) return Fail(tool);
 
             var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options), Excluded(options), out var fromPackages);
+
+            // Another repository's projects are left as they are: their edits could not be committed here.
+            var inSubmodules = consumers.Where(c => RepositoryFiles.SubmoduleOf(root, c.Project) != null).ToList();
+            consumers.RemoveAll(inSubmodules.Contains);
+            if (consumers.Count == 0 && inSubmodules.Count > 0)
+                return Fail("the only projects referencing assemblies by HintPath are in git submodules, which belong to other " +
+                            "repositories - init does not change those: " +
+                            string.Join(", ", inSubmodules.Select(c => Path.GetRelativePath(root, c.Project)).Distinct()));
+
             if (consumers.Count == 0)
             {
                 // Plankton: every HintPath points into a packages.config folder, which a CI restore fills.
@@ -110,6 +119,7 @@ namespace MinRef
 
                 PrintNextSteps(untracked, files.Where(shipped.Contains).Select(f => RepositoryFiles.Relative(root, f)).ToList());
                 WarnCopyLocal(consumers, shipped);
+                WarnSubmodules(root, inSubmodules, files.Where(f => !shipped.Contains(f) && RepositoryFiles.IsInside(f, root)));
                 return 0;
             }
             finally
@@ -297,6 +307,30 @@ namespace MinRef
             Console.Error.WriteLine("         Provided at run time (by a game or host)? Set Private=false on them and this goes away.");
             Console.Error.WriteLine("         Shipped with your release? Keep them out of the stubs, and committed:");
             Console.Error.WriteLine("           dotnet minref init " + string.Join(" ", copied.Select(a => "--exclude " + a)));
+        }
+
+        /// <summary>
+        /// Projects in git submodules were left alone. Harmless - unless they compile against an assembly this
+        /// init stops committing: CI checks the submodule out unchanged, and it no longer finds it.
+        /// </summary>
+        private static void WarnSubmodules(string root, List<Consumer> inSubmodules, IEnumerable<string> untracked)
+        {
+            if (inSubmodules.Count == 0) return;
+
+            var removed = new HashSet<string>(untracked.Select(Path.GetFullPath), StringComparer.OrdinalIgnoreCase);
+            var projects = inSubmodules.Select(c => Path.GetRelativePath(root, c.Project)).Distinct().ToList();
+            var needed = inSubmodules.SelectMany(c => c.References).Where(r => removed.Contains(Path.GetFullPath(r.File)))
+                .Select(r => r.Assembly).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(a => a, StringComparer.OrdinalIgnoreCase).ToList();
+
+            Console.WriteLine();
+            Console.WriteLine("Left as they are - in git submodules, so another repository's files: " + string.Join(", ", projects));
+            if (needed.Count == 0) return;
+
+            Console.Error.WriteLine("warning: they compile against assemblies init stops committing here, so CI - which checks them out");
+            Console.Error.WriteLine("         unchanged - cannot build them:");
+            Console.Error.WriteLine("           " + string.Join(", ", needed));
+            Console.Error.WriteLine("         Keep those committed, or change the submodule in its own repository:");
+            Console.Error.WriteLine("           dotnet minref init " + string.Join(" ", needed.Select(a => "--exclude " + a)));
         }
 
         private static void PrintNextSteps(List<string> untracked, List<string> shipped)
