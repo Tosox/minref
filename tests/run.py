@@ -11,7 +11,9 @@ For each (target framework, C# version) entry below:
   4. rebuild a copy with lib/ gone, as CI would, and verify that against the real build too.
 
 Plus "two-versions": one repository whose two consumers build against two versions of FeatureLib
-(a project per SDK release, as CAD plugins do). Each must get its own version's stub.
+(a project per SDK release, as CAD plugins do). Each must get its own version's stub. And
+"keep-suggestion": a consumer using an enum only as a number, which no channel can see - init must
+fail naming the --keep line, and pass once it is given.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -115,6 +117,29 @@ def two_versions(work):
                                 (os.path.join("B", "Consumer.csproj"), "netstandard2.1")])
 
 
+def keep_suggestion(work):
+    """(int)InlinedOnly.Two compiles to 2 alone: init must fail, name the --keep line, and pass with it."""
+    base = os.path.join(work, "keep-suggestion")
+    shutil.rmtree(base, ignore_errors=True)
+    repo, ci = os.path.join(base, "repo"), os.path.join(base, "ci")
+
+    build_lib(os.path.join(base, "featurelib"), "net8.0", "12.0", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    write_consumer(repo, "net8.0", "12.0", 7, "modern", "lib\\FeatureLib.dll")
+    with open(os.path.join(repo, "InlinedOnly.cs"), "w", encoding="utf-8") as f:
+        f.write("static class UsesInlinedOnly { static int Value() => (int)FeatureLib.InlinedOnly.Two; }\n")
+
+    code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
+    if code == 0 or "         FeatureLib.InlinedOnly\n" not in out.replace("\r\n", "\n"):
+        raise Failure("init did not name the --keep line", out)
+
+    # The advice, followed literally.
+    with open(os.path.join(repo, "minref.keep"), "w", encoding="utf-8") as f:
+        f.write("FeatureLib.InlinedOnly\n")
+    init(repo, "--keep", "minref.keep")
+
+    return ci_verify(repo, ci, [("Consumer.csproj", "net8.0")])
+
+
 # ----- steps -----
 
 def build_lib(source, tfm, lang, level, runtime, version, output):
@@ -139,9 +164,9 @@ def write_consumer(directory, tfm, lang, level, runtime, hint):
         f.write(CONSUMER.format(tfm=tfm, lang=lang, removes=removes, runtime=runtime, hint=hint))
 
 
-def init(repo):
+def init(repo, *args):
     """Builds, generates, builds against the stubs alone and verifies."""
-    code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
+    code, out = run(["dotnet", MINREF, "init", *args], cwd=repo, check=False)
     if code != 0:
         raise Failure("init failed", out)
 
@@ -167,7 +192,8 @@ def main():
     work = os.path.join(tempfile.gettempdir(), "minref-tests")
     print(f"work directory: {work}", flush=True)
 
-    jobs = [(e[0], lambda e=e: entry(work, *e)) for e in ENTRIES] + [("two-versions", lambda: two_versions(work))]
+    jobs = [(e[0], lambda e=e: entry(work, *e)) for e in ENTRIES] + [("two-versions", lambda: two_versions(work)),
+                                                                ("keep-suggestion", lambda: keep_suggestion(work))]
 
     failed = []
     for name, job in jobs:

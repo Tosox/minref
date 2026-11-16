@@ -59,4 +59,12 @@ namespace FeatureLib
         Low = -5,
         High = int.MaxValue,
     }
+
+    // Used by the "keep-suggestion" scenario only as (int)InlinedOnly.Two - a number in the compiled
+    // consumer and nothing else, so no channel finds it; init has to name the --keep line instead.
+    public enum InlinedOnly
+    {
+        One = 1,
+        Two = 2,
+    }
 }

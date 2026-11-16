@@ -90,7 +90,7 @@ namespace MinRef
                 RepositoryFiles.AddToGitignore(Path.Combine(root, ".gitignore"), untracked);
 
                 // Prove it.
-                if (!ProveStubBuild(consumers)) return 1;
+                if (!ProveStubBuild(consumers, OptionValue(options, "--keep"))) return 1;
 
                 PrintNextSteps(untracked);
                 return 0;
@@ -123,7 +123,7 @@ namespace MinRef
         /// Builds each project against the stubs alone, as CI will - in Release and, where it was read, in
         /// Debug - and verifies each build against its real one.
         /// </summary>
-        private static bool ProveStubBuild(List<Consumer> consumers)
+        private static bool ProveStubBuild(List<Consumer> consumers, string keep)
         {
             var scratch = ScratchDirectory();
             var failed = false;
@@ -141,7 +141,11 @@ namespace MinRef
 
                     var extra = new List<string> { "-p:MinRefUseReal=false", "-o", output };
                     if (consumer.MultiTargeted) extra.AddRange(new[] { "-f", consumer.Framework });
-                    if (!MSBuild.Build(consumer.Project, configuration, extra.ToArray())) return false;
+                    if (!MSBuild.Build(consumer.Project, configuration, out var log, extra.ToArray()))
+                    {
+                        SuggestKeep(log, consumers, keep);
+                        return false;
+                    }
 
                     Console.WriteLine();
                     var verified = Verifier.Run(new VerifyOptions
@@ -164,6 +168,27 @@ namespace MinRef
                 Console.Error.WriteLine("       A member reached by a computed name may need --keep; then rerun init.");
             }
             return !failed;
+        }
+
+        /// <summary>
+        /// A stub build that fails over a name the compiled code never showed - an enum used only as a
+        /// number - is fixed by a --keep line. The compiler names what is missing; KeepSuggestions finds
+        /// it in the real assemblies, so the line can be copied rather than looked up.
+        /// </summary>
+        private static void SuggestKeep(string buildOutput, List<Consumer> consumers, string keep)
+        {
+            var lines = KeepSuggestions.From(buildOutput, consumers.SelectMany(c => c.References).Select(r => r.File));
+            if (lines.Count == 0) return;
+
+            Console.Error.WriteLine();
+            Console.Error.WriteLine("error: the stubs lack names your compiled code never shows - an enum used only as a number,");
+            Console.Error.WriteLine("       (int)Flags.Middle, compiles to the number alone. These --keep lines add them:");
+            Console.Error.WriteLine();
+            foreach (var line in lines) Console.Error.WriteLine("         " + line);
+            Console.Error.WriteLine();
+            Console.Error.WriteLine(keep != null
+                ? $"       Add them to {keep} and rerun init."
+                : "       Put them in a file, minref.keep say, and rerun: dotnet minref init --keep minref.keep");
         }
 
         private static void PrintNextSteps(List<string> untracked)

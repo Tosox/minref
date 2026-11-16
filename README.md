@@ -170,8 +170,9 @@ declarations the compiler binds them through.
 The Debug build is read as well as the Release one. `Debug.Assert(x.IsValid)` and `Debug.Print`
 are `[Conditional("DEBUG")]`: a Release build drops the call, arguments and all, yet the compiler
 still binds those arguments - so does `#if DEBUG` code in a Debug build. One thing no build shows: an
-enum used only as a number, `(int)Flags.Middle`, compiles to the number alone. If the stub build
-reports such a name missing, list it in a `--keep` file.
+enum used only as a number, `(int)Flags.Middle`, compiles to the number alone. When that leaves the
+stub build short of a name, `init` stops and prints the `--keep` lines that fix it, found in the real
+assemblies; put them in a file and rerun `init --keep <file>`.
 
 Mixed-mode (C++/CLI) assemblies such as the Revit API are trimmed like any other: their native code
 is never kept, so the stub is plain IL.

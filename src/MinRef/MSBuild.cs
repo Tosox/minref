@@ -10,11 +10,16 @@ namespace MinRef
     /// <summary>Running dotnet, and reading what `dotnet msbuild -getProperty/-getItem` prints.</summary>
     internal static class MSBuild
     {
-        public static bool Build(string project, string configuration, params string[] extra)
+        public static bool Build(string project, string configuration, params string[] extra) =>
+            Build(project, configuration, out _, extra);
+
+        /// <param name="output">What the build printed - the compiler errors, when it failed.</param>
+        public static bool Build(string project, string configuration, out string output, params string[] extra)
         {
             Console.WriteLine($"building {Path.GetFileName(project)} {configuration}{(extra.Length > 0 ? " against the stubs" : "")}");
 
             var result = Dotnet(new[] { "build", project, "-c", configuration, "-nologo", "-v", "q" }.Concat(extra));
+            output = result.Output;
             if (result.Code == 0) return true;
 
             Console.Error.WriteLine(result.Output);

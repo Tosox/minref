@@ -465,6 +465,12 @@ namespace MinRef
                 AddMember(property.GetMethod);
                 AddMember(property.SetMethod);
             }
+
+            foreach (var @event in type.Events.Where(e => e.Name == name))
+            {
+                AddMember(@event.AddMethod);
+                AddMember(@event.RemoveMethod);
+            }
         }
 
         // ----- lookups -----
