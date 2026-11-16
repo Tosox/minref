@@ -72,6 +72,12 @@ only some projects - for instance when another one cannot build on this machine 
 `--exclude <assembly>` (repeatable) for a reference that must stay real and committed, and the
 `--target`, `--keep` and `--no-nameof-scan` options below.
 
+Some projects only Visual Studio's MSBuild.exe can build - an old-style WinForms project whose forms
+carry images (binary `.resx`, error MSB3822 under `dotnet`), or T4 templates. `--msbuild vs` makes
+MinRef build with the newest Visual Studio's MSBuild.exe, found with vswhere on each run; a path to
+an `MSBuild.exe` works too, but `vs` keeps your machine's install path out of the committed
+`minref.args`. Regenerate uses the same.
+
 A stub is never copied into your build output. A reference the real build copies there (its
 `Private` is not `false`) is fine when a host provides it at run time - a game, KeePass - and
 missing from a CI build's output when your release bundles it. `init` lists such references: set
@@ -239,9 +245,8 @@ changes underneath you, a stub build still succeeds and you find out at runtime.
 Keep the real check by building against the real assemblies when they are present - the same step
 that regenerates the stubs. Your machine catches drift; everyone else gets a small repository.
 
-`init` drives the `dotnet` CLI. A project only Visual Studio's MSBuild.exe can build - T4 templates,
-binary `.resx` resources in an old-style project - is out of reach for now, and so are references
-added inside an MSBuild target rather than declared as items (a target that finds the game through
+A project only Visual Studio's MSBuild.exe can build needs `--msbuild vs` (above). Out of reach are
+references added inside an MSBuild target rather than declared as items (a target that finds the game through
 Steam's library folders at build time): `init` reads the references MSBuild declares, before any
 target runs. It names such targets when it finds them; declaring the references in a top-level
 `ItemGroup` instead - a property can still compute the path - makes them visible.

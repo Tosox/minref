@@ -40,6 +40,7 @@ namespace MinRef
             // no code left to start or to sign.
             module.Resources.Clear();
             module.EntryPoint = null;
+            module.Kind = ModuleKind.Dll;   // a host program's stub (KeePass.exe) is a library like any other
             module.Attributes &= ~ModuleAttributes.StrongNameSigned;
 
             // A mixed-mode (C++/CLI) original has no native code left either: <Module> is empty and every

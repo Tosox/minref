@@ -19,7 +19,8 @@ assembly no framework provides, like Office interop or WebView2 - must be stubbe
 "xaml": a WPF app using a control library only from XAML, which leaves its uses in BAML, not IL. And
 "facade": a library naming a type through a facade's forwarder (Unity's UnityEngine.dll), plus a
 referenced DLL the consumer also embeds, which must stay committed. And "copy-local": a reference
-the release ships by copy - init must warn, and --exclude must keep it real and committed.
+the release ships by copy - init must warn, and --exclude must keep it real and committed. And
+"msbuild": the net472 entry through Visual Studio's MSBuild.exe (init --msbuild vs); SKIP without it.
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -129,7 +130,7 @@ class Failure(Exception):
         self.output = output
 
 
-def entry(work, name, tfm, lang, level, runtime):
+def entry(work, name, tfm, lang, level, runtime, init_args=()):
     base = os.path.join(work, name)
     shutil.rmtree(base, ignore_errors=True)
     lib_src, repo, ci = (os.path.join(base, x) for x in ("featurelib", "repo", "ci"))
@@ -141,7 +142,7 @@ def entry(work, name, tfm, lang, level, runtime):
     write_consumer(repo, tfm, lang, level, runtime, "lib\\FeatureLib.dll")
 
     # 3. init: builds, generates, builds against the stubs alone, verifies
-    init(repo)
+    init(repo, *init_args)
 
     # 4. CI: the committed tree without the real DLL
     return ci_verify(repo, ci, [("Consumer.csproj", tfm)])
@@ -402,6 +403,14 @@ def copy_local(work):
     return out.strip().splitlines()[-1]
 
 
+def msbuild(work):
+    """The net472 entry with every build through Visual Studio's MSBuild.exe, found by vswhere."""
+    vswhere = os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    if not os.path.exists(vswhere):
+        raise Skip("no Visual Studio here (vswhere)")
+    return entry(work, "msbuild", "net472", "7.3", 7, "modern", init_args=("--msbuild", "vs"))
+
+
 # ----- steps -----
 
 def build_lib(source, tfm, lang, level, runtime, version, output, assembly="FeatureLib"):
@@ -461,7 +470,8 @@ def main():
                                                                 ("vendor-named", lambda: vendor_named(work)),
                                                                 ("xaml", lambda: xaml(work)),
                                                                 ("facade", lambda: facade(work)),
-                                                                ("copy-local", lambda: copy_local(work))]
+                                                                ("copy-local", lambda: copy_local(work)),
+                                                                ("msbuild", lambda: msbuild(work))]
 
     failed = []
     for name, job in jobs:

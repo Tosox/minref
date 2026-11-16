@@ -43,32 +43,36 @@ namespace MinRef
         /// </returns>
         public static (int Code, string Output, string Stdout) Dotnet(IEnumerable<string> args)
         {
-            var info = new ProcessStartInfo("dotnet")
+            var list = args.ToList();
+
+            // Regenerate runs inside a build; a nested build that triggered MinRef.props' regenerate again
+            // would recurse without end (it did: ResolveReferences builds project references). The global
+            // property reaches every project a nested build touches.
+            var isBuild = list[0] == "build" || list[0] == "msbuild";
+            if (isBuild)
+            {
+                list.Add("-p:MinRefAutoRegenerate=false");
+
+                var solution = list.Count > 1 ? Solution(list[1]) : null;
+                if (solution != null)
+                {
+                    var directory = Path.GetDirectoryName(solution) + Path.DirectorySeparatorChar;
+                    list.Add("-p:SolutionDir=" + directory);
+                    list.Add("-p:SolutionPath=" + solution);
+                    list.Add("-p:SolutionName=" + Path.GetFileNameWithoutExtension(solution));
+                    list.Add("-p:SolutionFileName=" + Path.GetFileName(solution));
+                    list.Add("-p:SolutionExt=" + Path.GetExtension(solution));
+                }
+            }
+
+            var useExe = isBuild && Executable != null;
+            var info = new ProcessStartInfo(useExe ? Executable : "dotnet")
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false
             };
-            foreach (var arg in args) info.ArgumentList.Add(arg);
-
-            // Regenerate runs inside a build; a nested build that triggered MinRef.props' regenerate again
-            // would recurse without end (it did: ResolveReferences builds project references). The global
-            // property reaches every project a nested build touches.
-            if (info.ArgumentList[0] == "build" || info.ArgumentList[0] == "msbuild")
-            {
-                info.ArgumentList.Add("-p:MinRefAutoRegenerate=false");
-
-                var solution = info.ArgumentList.Count > 1 ? Solution(info.ArgumentList[1]) : null;
-                if (solution != null)
-                {
-                    var directory = Path.GetDirectoryName(solution) + Path.DirectorySeparatorChar;
-                    info.ArgumentList.Add("-p:SolutionDir=" + directory);
-                    info.ArgumentList.Add("-p:SolutionPath=" + solution);
-                    info.ArgumentList.Add("-p:SolutionName=" + Path.GetFileNameWithoutExtension(solution));
-                    info.ArgumentList.Add("-p:SolutionFileName=" + Path.GetFileName(solution));
-                    info.ArgumentList.Add("-p:SolutionExt=" + Path.GetExtension(solution));
-                }
-            }
+            foreach (var arg in useExe ? ForMSBuildExe(list) : list) info.ArgumentList.Add(arg);
 
             using (var process = Process.Start(info))
             {
@@ -77,6 +81,60 @@ namespace MinRef
                 process.WaitForExit();
                 return (process.ExitCode, output + error.Result, output);
             }
+        }
+
+        // ----- MSBuild.exe -----
+
+        /// <summary>
+        /// MSBuild.exe instead of the dotnet CLI (init --msbuild), for projects only Visual Studio's MSBuild
+        /// builds: binary .resx resources in old-style WinForms projects (MSB3822 under dotnet - keepassrpc,
+        /// keechallenge), T4 templates (KeePassRDP). Null: dotnet.
+        /// </summary>
+        public static string Executable;
+
+        /// <summary>The --msbuild value: a path, or "vs" for the newest Visual Studio's, found by vswhere.</summary>
+        public static string Locate(string value)
+        {
+            if (!value.Equals("vs", StringComparison.OrdinalIgnoreCase))
+                return File.Exists(value) ? Path.GetFullPath(value) : null;
+
+            var vswhere = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                                       "Microsoft Visual Studio", "Installer", "vswhere.exe");
+            if (!File.Exists(vswhere)) return null;
+
+            var info = new ProcessStartInfo(vswhere) { RedirectStandardOutput = true, UseShellExecute = false };
+            foreach (var arg in new[] { "-latest", "-products", "*", "-requires", "Microsoft.Component.MSBuild", "-find", @"MSBuild\**\Bin\MSBuild.exe" })
+                info.ArgumentList.Add(arg);
+
+            using (var process = Process.Start(info))
+            {
+                var found = process.StandardOutput.ReadToEnd().Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0);
+                process.WaitForExit();
+                return found != null && File.Exists(found) ? found : null;
+            }
+        }
+
+        /// <summary>`dotnet build` / `dotnet msbuild` arguments, as MSBuild.exe takes them.</summary>
+        private static List<string> ForMSBuildExe(List<string> args)
+        {
+            var result = new List<string>();
+            var restore = args[0] == "build";
+
+            for (var i = 1; i < args.Count; i++)
+            {
+                switch (args[i])
+                {
+                    case "-c": result.Add("-p:Configuration=" + args[++i]); break;
+                    case "-f": result.Add("-p:TargetFramework=" + args[++i]); break;
+                    case "-o": result.Add("-p:OutDir=" + args[++i].TrimEnd('\\', '/') + Path.DirectorySeparatorChar); break;
+                    case "-v": result.Add("-v:" + args[++i]); break;
+                    case "--no-restore": restore = false; break;
+                    default: result.Add(args[i]); break;
+                }
+            }
+
+            if (restore) result.Add("-restore");
+            return result;
         }
 
         // ----- the solution -----

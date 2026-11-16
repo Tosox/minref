@@ -26,7 +26,8 @@ namespace MinRef
         {
             foreach (var directory in directories.Concat(searchOnly).Where(Directory.Exists)) AddSearchDirectory(directory);
 
-            foreach (var path in directories.SelectMany(d => Directory.GetFiles(d, "*.dll")))
+            // .exe too: a plugin compiles against its host program (KeePass.exe).
+            foreach (var path in directories.SelectMany(d => Directory.GetFiles(d, "*.dll").Concat(Directory.GetFiles(d, "*.exe"))))
             {
                 AssemblyDefinition assembly;
                 try { assembly = AssemblyDefinition.ReadAssembly(path, new ReaderParameters { AssemblyResolver = this }); }

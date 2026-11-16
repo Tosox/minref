@@ -138,6 +138,9 @@ namespace MinRef
             var block = lines.Where(l => !theirs.Contains(l)).Distinct().ToList();
             if (block.Count > 0) all.InsertRange(start, new[] { GitignoreHeader }.Concat(block));
 
+            // A block taken out entirely takes the blank line it was set apart with.
+            else if (old.Count > 0 && start == all.Count && start > 0 && all[start - 1].Trim().Length == 0) all.RemoveAt(start - 1);
+
             WriteIfChanged(path, string.Concat(all.Select(l => l + newline)));
 
             foreach (var line in block.Except(old)) Console.WriteLine($"gitignored {line}");

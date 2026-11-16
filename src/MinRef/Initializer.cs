@@ -46,6 +46,9 @@ namespace MinRef
 
             // What they reference.
             var options = Without(Without(args, "--out"), ProjectOption);
+            var tool = UseMSBuild(options);
+            if (tool != null) return Fail(tool);
+
             var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options), Excluded(options));
             if (consumers.Count == 0)
             {
@@ -258,6 +261,12 @@ namespace MinRef
 
             var projects = Values(saved, ProjectOption).Select(Path.GetFullPath).ToList();
             var options = Without(saved, ProjectOption);
+            var tool = UseMSBuild(options);
+            if (tool != null)
+            {
+                Console.WriteLine("skipped: " + tool);   // inside a build: a reason to wait, not to fail it
+                return 0;
+            }
 
             var consumers = ConsumerProjects.Discover(projects, stubs, Targets(options), Excluded(options));
             if (consumers.Count == 0)
@@ -344,7 +353,7 @@ namespace MinRef
             var referenceDirectories = references.Select(r => Path.GetDirectoryName(r.File)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
             // generate: the real assemblies, where else to resolve from, what to trim, and the consumers.
-            var generate = new List<string>(Without(options, "--exclude")) { "--out", stubs };
+            var generate = new List<string>(Without(Without(options, "--exclude"), "--msbuild")) { "--out", stubs };
 
             foreach (var directory in referenceDirectories)
                 generate.AddRange(new[] { "--refs", directory });
@@ -398,6 +407,22 @@ namespace MinRef
 
         private static HashSet<string> Targets(List<string> options) =>
             new HashSet<string>(Values(options, "--target"), StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// --msbuild: build with MSBuild.exe (a path, or "vs" to find Visual Studio's each run - a path is
+        /// this machine's, and minref.args is committed). Saved for regenerate, never passed on to generate.
+        /// Returns why it cannot be used, or null.
+        /// </summary>
+        private static string UseMSBuild(List<string> options)
+        {
+            var value = OptionValue(options, "--msbuild");
+            if (value == null) return null;
+
+            MSBuild.Executable = MSBuild.Locate(value);
+            return MSBuild.Executable == null
+                ? (value == "vs" ? "--msbuild vs: no Visual Studio with MSBuild found (vswhere)" : $"--msbuild: {value} not found")
+                : null;
+        }
 
         /// <summary>--exclude: init's own option, saved for regenerate, never passed on to generate.</summary>
         private static HashSet<string> Excluded(List<string> options) =>
