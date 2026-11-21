@@ -84,18 +84,8 @@ build's output when your release bundles it. `init` lists such references:
 
 ## Game paths and deploy steps
 
-Set the path to the game or host in `Directory.Build.props`, or a local file it imports that is
-not committed:
-
-```xml
-<!-- Directory.Build.props -->
-<Project>
-  <Import Project="Directory.Build.local.props" Condition="Exists('Directory.Build.local.props')" />
-</Project>
-```
-
-Not in `.csproj.user` or `Directory.Build.targets`: those are read after `MinRef.props`, so it
-would not see the real assemblies there, and `init` stops with an error saying so.
+Set the path to the game or host wherever you like - `.csproj.user`, a `Directory.Build` file, an
+environment variable. Keep it out of what you commit, so CI and fresh clones build against the stubs.
 
 A step that copies your build into the game works in CI as long as it only runs when the path is
 set. Builds MinRef starts itself - `init` runs up to six, and a refresh builds Debug - set

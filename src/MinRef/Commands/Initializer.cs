@@ -134,16 +134,13 @@ internal static class Initializer
             if (RepositoryFiles.AddImport(file, props))
                 Console.WriteLine($"imported {PropsWriter.FileName} into {Path.GetRelativePath(root, file)}");
 
-        // With the real files on disk the projects must still use them. A probe built from a
-        // property defined after the import would read as missing, and this machine would quietly
-        // build against the stubs.
-        var useReal = MSBuild.InParallel(projects, project =>
-            MSBuild.GetProperties(project, "Release", ["MinRefUseReal"])["MinRefUseReal"]);
-        for (var i = 0; i < projects.Count; i++)
-            if (useReal[i] != "true")
-                return $"{projects[i]} does not see its real assemblies through {PropsWriter.FileName}. " +
-                       "Is a HintPath property defined after the import - in Directory.Build.targets, or the project's " +
-                       ".csproj.user? Define it in Directory.Build.props, or a file that imports.";
+        // With the real files on disk the projects must still use them, or this machine would
+        // quietly build against the stubs.
+        var stubbed = MSBuild.InParallel(consumers, c => StubReferenceInRealMode(c, stubs));
+        for (var i = 0; i < consumers.Count; i++)
+            if (stubbed[i] is { } stub)
+                return $"{consumers[i].Project} builds against {stub} although its real assemblies are on disk: " +
+                       $"a path {PropsWriter.FileName} checks does not exist when the project is built.";
 
         // And in stub mode no reference may still name a real file: the stub build would compile
         // against the real assembly, and verify.
@@ -156,6 +153,15 @@ internal static class Initializer
                        $"reference into the repository, or import {PropsWriter.FileName} at the end of that file.";
 
         return null;
+    }
+
+    /// <summary>A stub that an ordinary evaluation references, or null.</summary>
+    private static string? StubReferenceInRealMode(Consumer consumer, string stubs)
+    {
+        var json = MSBuild.Evaluate(consumer.Project, ["-p:Configuration=Release", "-getItem:Reference", .. consumer.FrameworkArgs]);
+        return MSBuild.Items(json, "Reference")
+            .SelectMany(item => new[] { MSBuild.Metadata(item, "HintPath"), MSBuild.Metadata(item, "FullPath") })
+            .FirstOrDefault(path => path.Length > 0 && Path.IsPathRooted(path) && RepositoryFiles.IsInside(path, stubs));
     }
 
     /// <summary>A real file that a stub-mode evaluation still references, or null.</summary>

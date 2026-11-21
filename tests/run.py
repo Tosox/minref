@@ -34,6 +34,7 @@ Further scenarios, each described at its function:
   dirty                      the build stamps git's dirty state, which init's own edits change
   deploy                     a deploy step skips the builds MinRef starts, but not the project's own
   unset-property             a HintPath built from a property that is not set; init names it
+  csproj-user                the game path set in .csproj.user, read after MinRef.props
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -803,6 +804,21 @@ def unset_property(work):
     return [l for l in out.splitlines() if "$(GameDir)" in l][0].strip()
 
 
+def csproj_user(work):
+    """The game path set in the project's .csproj.user, which MSBuild reads after MinRef.props: the
+    real assemblies must still be found, and CI - without the .user file - builds against the stubs."""
+    base, repo, ci = scenario(work, "csproj-user")
+    game = os.path.join(base, "game")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", game)
+    write_consumer(repo, "netstandard2.0", "7.3", 7, "modern", "$(GameDir)\\FeatureLib.dll")
+    write(os.path.join(repo, "Consumer.csproj.user"),
+          "<Project>\n  <PropertyGroup><GameDir>" + game + "</GameDir></PropertyGroup>\n</Project>\n")
+
+    init(repo)
+    return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")], ignore=("*.user",))
+
+
 def scenario(work, name):
     """A fresh directory for one scenario: its base, the repository in it, and the CI copy to make."""
     base = os.path.join(work, name)
@@ -863,9 +879,9 @@ def init(repo, *args):
         raise Failure("init failed", out)
 
 
-def ci_verify(repo, ci, projects):
+def ci_verify(repo, ci, projects, ignore=()):
     """The committed tree without the real DLLs, built as CI would, verified against the real builds."""
-    shutil.copytree(repo, ci, ignore=shutil.ignore_patterns("bin", "obj", "lib"))
+    shutil.copytree(repo, ci, ignore=shutil.ignore_patterns("bin", "obj", "lib", *ignore))
     last = None
     for project, tfm in projects:
         run(["dotnet", "build", os.path.join(ci, project), "-c", "Release", "-nologo", "-v", "q",
@@ -909,6 +925,7 @@ def main():
         "dirty": lambda: dirty(work),
         "deploy": lambda: deploy(work),
         "unset-property": lambda: unset_property(work),
+        "csproj-user": lambda: csproj_user(work),
     })
 
     unknown = wanted - jobs.keys()
