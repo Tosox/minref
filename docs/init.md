@@ -82,6 +82,35 @@ build's output when your release bundles it. `init` lists such references:
 - pass `--exclude <assembly>` for what you ship. Rerunning `init` with `--exclude` also takes
   those files back out of the `.gitignore` block.
 
+## Game paths and deploy steps
+
+Set the path to the game or host in `Directory.Build.props`, or a local file it imports that is
+not committed:
+
+```xml
+<!-- Directory.Build.props -->
+<Project>
+  <Import Project="Directory.Build.local.props" Condition="Exists('Directory.Build.local.props')" />
+</Project>
+```
+
+Not in `.csproj.user` or `Directory.Build.targets`: those are read after `MinRef.props`, so it
+would not see the real assemblies there, and `init` stops with an error saying so.
+
+A step that copies your build into the game works in CI as long as it only runs when the path is
+set. Builds MinRef starts itself - `init` runs up to six, and a refresh builds Debug - set
+`MinRefBuild=true`, so the step can skip them too:
+
+```xml
+<!-- Directory.Build.targets -->
+<Project>
+  <Target Name="Deploy" AfterTargets="Build"
+          Condition="'$(DeployDir)' != '' And '$(MinRefBuild)' != 'true'">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(DeployDir)" />
+  </Target>
+</Project>
+```
+
 ## When the stub build fails
 
 One thing no build shows: an enum used only as a number, `(int)Flags.Middle`, compiles to the
@@ -90,8 +119,9 @@ lines that fix it. Put them in a file and rerun `init --keep <file>`.
 
 ## What init cannot fix
 
-- A project whose build itself needs the game: a post-build step copying into the install folder,
-  or an IL weaver that is not installed. Those do not build in CI with or without MinRef.
+- A project whose build itself needs the game - an IL weaver run from the install folder, or a
+  deploy step that runs even when the path is not set. Those do not build in CI with or without
+  MinRef; see [Game paths and deploy steps](#game-paths-and-deploy-steps) for the copy case.
 - References added inside an MSBuild target rather than declared as items. `init` reads what
   MSBuild declares before any target runs, and names such targets when it finds them. Declare the
   references in a top-level `ItemGroup` instead; a property can still compute the path.

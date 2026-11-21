@@ -25,12 +25,12 @@ internal static class Initializer
             return Program.Fail(unusable);
 
         var projects = options.Projects.Count > 0 ? options.Projects : FindProjects(root, stubs);
-        var consumers = ConsumerProjects.Discover(projects, stubs, options.Targets, options.Excluded, out var fromPackages);
+        var consumers = ConsumerProjects.Discover(projects, stubs, options.Targets, options.Excluded, out var fromPackages, out var missing);
 
         // Projects in git submodules are another repository's files: edits there could not be committed here.
         var inSubmodules = consumers.Where(c => RepositoryFiles.SubmoduleOf(root, c.Project) != null).ToList();
         consumers.RemoveAll(inSubmodules.Contains);
-        if (consumers.Count == 0) return Program.Fail(ExplainNothingToStub(root, projects, inSubmodules, fromPackages));
+        if (consumers.Count == 0) return Program.Fail(ExplainNothingToStub(root, projects, inSubmodules, fromPackages, missing));
 
         if (consumers.GroupBy(c => c.TargetPath, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1) is { } shared)
             return Program.Fail($"{string.Join(" and ", shared.Select(c => c.Framework))} of {Path.GetFileName(shared.First().Project)} " +
@@ -77,12 +77,20 @@ internal static class Initializer
             .ToList();
 
     /// <summary>Why no project is left to switch: the likeliest cause first.</summary>
-    private static string ExplainNothingToStub(string root, List<string> projects, List<Consumer> inSubmodules, List<string> fromPackages)
+    private static string ExplainNothingToStub(string root, List<string> projects, List<Consumer> inSubmodules, List<string> fromPackages,
+                                               List<string> missing)
     {
         if (inSubmodules.Count > 0)
             return "the only projects referencing assemblies by HintPath are in git submodules, which belong to other " +
                    "repositories - init does not change those: " +
                    string.Join(", ", inSubmodules.Select(c => Path.GetRelativePath(root, c.Project)).Distinct());
+
+        // A HintPath built from a property that is not set here, $(GameDir)\..., points nowhere.
+        if (missing.Count > 0)
+            return "the HintPaths of these references point to files that do not exist - is the property they use set on this machine?\n" +
+                   string.Concat(missing.Take(5).Select(m => $"         {m}\n")) +
+                   (missing.Count > 5 ? $"         and {missing.Count - 5} more\n" : "") +
+                   "       Set it (in Directory.Build.props, say) so the real assemblies are found, and rerun init.";
 
         // packages.config projects: every HintPath points into a packages folder.
         if (fromPackages.Count > 0)
@@ -134,7 +142,8 @@ internal static class Initializer
         for (var i = 0; i < projects.Count; i++)
             if (useReal[i] != "true")
                 return $"{projects[i]} does not see its real assemblies through {PropsWriter.FileName}. " +
-                       "Is a HintPath property defined after the import (Directory.Build.targets)?";
+                       "Is a HintPath property defined after the import - in Directory.Build.targets, or the project's " +
+                       ".csproj.user? Define it in Directory.Build.props, or a file that imports.";
 
         // And in stub mode no reference may still name a real file: the stub build would compile
         // against the real assembly, and verify.

@@ -22,6 +22,9 @@ internal sealed class Consumer
     /// <summary>HintPath references into a restored packages folder: CI restores them, so they are never stubbed.</summary>
     public List<string> FromPackages { get; } = [];
 
+    /// <summary>HintPath references whose file does not exist, as "Identity: HintPath as written".</summary>
+    public List<string> Missing { get; } = [];
+
     /// <summary>Every assembly it was compiled against (ReferencePath), known after a build.</summary>
     public List<string> Compiled { get; set; } = [];
 

@@ -23,12 +23,14 @@ internal static class ConsumerProjects
     /// <param name="targets">When not empty, the only assemblies to stub (--target).</param>
     /// <param name="excluded">Assemblies never stubbed (--exclude).</param>
     /// <param name="fromPackages">References skipped as restored packages, so "nothing to stub" can say why.</param>
+    /// <param name="missing">References whose HintPath names no file, as "Identity: HintPath as written".</param>
     public static List<Consumer> Discover(IEnumerable<string> projects, string stubs, ICollection<string> targets,
-                                          ICollection<string> excluded, out List<string> fromPackages)
+                                          ICollection<string> excluded, out List<string> fromPackages, out List<string> missing)
     {
         var root = RepositoryFiles.RepositoryRoot(stubs);
         var consumers = MSBuild.InParallel(projects, p => Evaluate(root, stubs, p, targets).ToList()).SelectMany(c => c).ToList();
         fromPackages = consumers.SelectMany(c => c.FromPackages).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        missing = consumers.SelectMany(c => c.Missing).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
         foreach (var consumer in consumers)
         {
@@ -170,7 +172,12 @@ internal static class ConsumerProjects
             if (hint.Length == 0) continue;
 
             var file = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(project)!, hint));
-            if (!File.Exists(file) || RepositoryFiles.IsInside(file, stubs)) continue;
+            if (RepositoryFiles.IsInside(file, stubs)) continue;
+            if (!File.Exists(file))
+            {
+                if (!IsPackageCache(file)) consumer.Missing.Add($"{identity}: {WrittenHintPath(project, identity) ?? hint}");
+                continue;
+            }
             if (IsPackageCache(file)) { consumer.FromPackages.Add(file); continue; }
 
             AssemblyNameReference assembly;

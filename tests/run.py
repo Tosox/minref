@@ -32,6 +32,8 @@ Further scenarios, each described at its function:
   library                    an unstubbed library whose overload names a type the consumer never does
   submodule                  a project in a git submodule is left alone, with a warning
   dirty                      the build stamps git's dirty state, which init's own edits change
+  deploy                     a deploy step skips the builds MinRef starts, but not the project's own
+  unset-property             a HintPath built from a property that is not set; init names it
 
 Needs only the .NET SDK (10 or later, for the newest entry) and Python 3. Exit 0 only if every entry
 passes. Work happens in a temporary directory, printed at the start.
@@ -763,6 +765,44 @@ def dirty(work):
     return "init verified a build stamped clean against one stamped dirty"
 
 
+def deploy(work):
+    """A deploy step that skips builds MinRef starts (MinRefBuild): init's builds copy nothing into the
+    'game', while the project's own build still does."""
+    base, repo, ci = scenario(work, "deploy")
+    game = os.path.join(base, "game")
+
+    build_lib(os.path.join(base, "featurelib"), "netstandard2.0", "7.3", 7, "modern", "1.2.3.4", os.path.join(repo, "lib"))
+    write_consumer(repo, "netstandard2.0", "7.3", 7, "modern", "lib\\FeatureLib.dll")
+    write(os.path.join(repo, "Directory.Build.targets"),
+          '<Project>\n  <PropertyGroup><DeployDir>' + game + '</DeployDir></PropertyGroup>\n'
+          '  <Target Name="Deploy" AfterTargets="Build" Condition="\'$(DeployDir)\' != \'\' And \'$(MinRefBuild)\' != \'true\'">\n'
+          '    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(DeployDir)" />\n'
+          '  </Target>\n</Project>\n')
+
+    init(repo)
+    if os.path.exists(game):
+        raise Failure("a build init started ran the deploy step", ", ".join(os.listdir(game)))
+
+    run(["dotnet", "build", os.path.join(repo, "Consumer.csproj"), "-c", "Release", "-nologo", "-v", "q",
+         "-p:MinRefAutoRegenerate=false"])
+    if not os.path.exists(os.path.join(game, "Consumer.dll")):
+        raise Failure("the project's own build no longer deploys", "")
+
+    return ci_verify(repo, ci, [("Consumer.csproj", "netstandard2.0")])
+
+
+def unset_property(work):
+    """A HintPath built from a property this machine does not set: init must name the HintPath rather
+    than report nothing to stub."""
+    _, repo, _ = scenario(work, "unset-property")
+    write_consumer(repo, "netstandard2.0", "7.3", 7, "modern", "$(GameDir)\\Managed\\FeatureLib.dll")
+
+    code, out = run(["dotnet", MINREF, "init"], cwd=repo, check=False)
+    if code == 0 or "FeatureLib: $(GameDir)\\Managed\\FeatureLib.dll" not in out:
+        raise Failure("init did not name the HintPath that points nowhere", out)
+    return [l for l in out.splitlines() if "$(GameDir)" in l][0].strip()
+
+
 def scenario(work, name):
     """A fresh directory for one scenario: its base, the repository in it, and the CI copy to make."""
     base = os.path.join(work, name)
@@ -867,6 +907,8 @@ def main():
         "library": lambda: library(work),
         "submodule": lambda: submodule(work),
         "dirty": lambda: dirty(work),
+        "deploy": lambda: deploy(work),
+        "unset-property": lambda: unset_property(work),
     })
 
     unknown = wanted - jobs.keys()

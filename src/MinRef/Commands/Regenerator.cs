@@ -55,7 +55,7 @@ internal static class Regenerator
         var options = InitOptions.Parse(saved);
         if (options.MSBuildTool != null && MSBuild.Use(options.MSBuildTool) is { } unusable) return Skip("skipped: " + unusable);
 
-        var consumers = ConsumerProjects.Discover(options.Projects, stubs, options.Targets, options.Excluded, out _);
+        var consumers = ConsumerProjects.Discover(options.Projects, stubs, options.Targets, options.Excluded, out _, out _);
         if (consumers.Count == 0) return Skip("no real assemblies on disk - nothing to regenerate from");
 
         if (consumers.FirstOrDefault(c => !File.Exists(c.TargetPath)) is { } unbuilt)

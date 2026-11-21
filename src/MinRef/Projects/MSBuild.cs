@@ -117,6 +117,9 @@ internal static class MSBuild
         // build touches, or MinRef.props' regenerate would start itself again without end.
         args.Add("-p:MinRefAutoRegenerate=false");
 
+        // Documented for projects: a deploy step skips builds MinRef starts with Condition="'$(MinRefBuild)' != 'true'".
+        args.Add("-p:MinRefBuild=true");
+
         // A solution build sets $(SolutionDir) and projects import through it; MinRef builds each
         // project on its own, so it passes what the solution would have set.
         if (Solution(args[1]) is { } solution)
