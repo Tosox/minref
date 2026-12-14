@@ -1,4 +1,4 @@
-<h1 align="center">MinRef</h1>
+<h1 align="center"><img src="https://raw.githubusercontent.com/Tosox/minref/master/assets/icon.png" width="40" align="top" alt=""> MinRef</h1>
 
 <p align="center">
   Usage-trimmed reference assemblies: for every binary dependency, a stub holding exactly the API you use.

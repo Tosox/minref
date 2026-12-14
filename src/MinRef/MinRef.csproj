@@ -23,6 +23,7 @@
     <!-- Plus LICENSE-EXCEPTION (packed below), which SPDX cannot express: it only adds permissions. -->
     <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
     <PackageReleaseNotes>https://github.com/Tosox/minref/blob/master/CHANGELOG.md</PackageReleaseNotes>
     <RepositoryType>git</RepositoryType>
     <PackageProjectUrl>https://github.com/Tosox/minref</PackageProjectUrl>
@@ -37,6 +38,7 @@
     <None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE-EXCEPTION" Pack="true" PackagePath="/" />
+    <None Include="../../assets/icon.png" Pack="true" PackagePath="/" />
   </ItemGroup>
 
 </Project>
