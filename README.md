@@ -88,6 +88,13 @@ Stubs/
 - A stub carries the names and signatures of the original. MinRef makes no claim about what you
   may redistribute.
 
+## 🎮 Used by
+
+- [SPT-AirFilterOnlyDrainsInRaid](https://github.com/Tosox/SPT-AirFilterOnlyDrainsInRaid) - an SPT mod
+- [SPT-WeaponHolstering](https://github.com/Tosox/SPT-WeaponHolstering) - an SPT mod
+
+Using MinRef? Open a PR to add yours.
+
 ## 🧪 Tests
 
 ```sh
