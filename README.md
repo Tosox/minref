@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/Tosox/minref/actions/workflows/build.yml"><img src="https://github.com/Tosox/minref/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+  <a href="https://www.nuget.org/packages/MinRef"><img src="https://img.shields.io/nuget/v/MinRef.svg" alt="NuGet"></a>
   <a href="https://github.com/Tosox/minref/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
   <img src="https://img.shields.io/badge/.NET-8.0%2B-512BD4.svg" alt=".NET 8.0+">
 </p>
@@ -18,7 +19,7 @@ game assembly typically becomes a few dozen KB. Commit the stubs and everyone ca
 [Refasmer](https://github.com/JetBrains/Refasmer) and [NStrip](https://github.com/BepInEx/NStrip)
 keep an assembly's whole API. MinRef keeps only what you use.
 
-## ✨ Features
+## 🎯 Features
 
 - **One command** - `dotnet minref init` switches a whole repository and proves the result.
 - **Nothing changes locally** - builds use the real assemblies where they exist, the stubs where they don't.
@@ -29,11 +30,8 @@ keep an assembly's whole API. MinRef keeps only what you use.
 
 ## 📦 Install
 
-Download the `.nupkg` from the [latest release](https://github.com/Tosox/minref/releases/latest),
-then in its folder:
-
 ```sh
-dotnet tool install -g MinRef --add-source .
+dotnet tool install -g MinRef
 ```
 
 What changed: [CHANGELOG](https://github.com/Tosox/minref/blob/master/CHANGELOG.md)
