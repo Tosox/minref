@@ -29,11 +29,14 @@ keep an assembly's whole API. MinRef keeps only what you use.
 
 ## 📦 Install
 
+Download the `.nupkg` from the [latest release](https://github.com/Tosox/minref/releases/latest),
+then in its folder:
+
 ```sh
-git clone https://github.com/Tosox/minref && cd minref
-dotnet pack src/MinRef -c Release -o nupkg
-dotnet tool install -g MinRef --add-source nupkg
+dotnet tool install -g MinRef --add-source .
 ```
+
+What changed: [CHANGELOG](https://github.com/Tosox/minref/blob/master/CHANGELOG.md)
 
 ## 🚀 Quick start
 

@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      changelog: ${{ steps.read.outputs.changelog }}
+    env:
+      DOTNET_NOLOGO: true
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Read version and changelog
+      id: read
+      run: |
+        version=$(dotnet msbuild src/MinRef/MinRef.csproj -getProperty:Version)
+        if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+          echo "::error::Tag v$version already exists - bump <Version> in src/MinRef/MinRef.csproj"
+          exit 1
+        fi
+        changelog=$(awk -v heading="## v$version" '{ sub(/\r$/, "") } $0 == heading { found = 1; next } /^## / { found = 0 } found' CHANGELOG.md)
+        if [ -z "$(tr -d '[:space:]' <<< "$changelog")" ]; then
+          echo "::error::No '## v$version' section in CHANGELOG.md - add the release notes first"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        {
+          echo "changelog<<CHANGELOG_EOF"
+          echo "$changelog"
+          echo "CHANGELOG_EOF"
+        } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: metadata
+    uses: ./.github/workflows/build.yml
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [ metadata, build ]
+    permissions:
+      contents: write
+    env:
+      TAG: v${{ needs.metadata.outputs.version }}
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: MinRef
+        path: nupkg
+
+    - name: Create GitHub release
+      uses: softprops/action-gh-release@v3
+      with:
+        tag_name: ${{ env.TAG }}
+        target_commitish: ${{ github.sha }}
+        name: ${{ env.TAG }}
+        body: ${{ needs.metadata.outputs.changelog }}
+        files: nupkg/*.nupkg
+        make_latest: true
