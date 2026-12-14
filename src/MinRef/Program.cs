@@ -18,10 +18,10 @@ internal static class Program
         MinRef - usage-trimmed reference assemblies for exactly the API surface you use.
 
         Usage:
-          minref init [options]
-          minref regenerate [<stubs dir>]
-          minref generate --refs <dir> --out <dir> [options] <assembly.dll> [assembly.dll ...]
-          minref verify <expected.dll> <actual.dll> [--target <name>]...
+          dotnet minref init [options]
+          dotnet minref regenerate [<stubs dir>]
+          dotnet minref generate --refs <dir> --out <dir> [options] <assembly.dll> [assembly.dll ...]
+          dotnet minref verify <expected.dll> <actual.dll> [--target <name>]...
 
         Init is the one-time switch for projects that reference assemblies by HintPath - from a
         folder in the repository, a game install, anywhere. Run it in the repository root: it builds
@@ -82,7 +82,7 @@ internal static class Program
         catch (UsageException ex)
         {
             Console.Error.WriteLine($"error: {ex.Message}");
-            Console.Error.WriteLine("Run 'minref --help' for usage.");
+            Console.Error.WriteLine("Run 'dotnet minref --help' for usage.");
             return ExitCode.Usage;
         }
         catch (Exception ex)
