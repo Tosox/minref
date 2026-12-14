@@ -17,11 +17,13 @@
     <PackageId>MinRef</PackageId>
     <Version>0.1.0</Version>
     <Authors>Tosox</Authors>
+    <Copyright>Copyright (c) 2026 Tosox</Copyright>
     <Description>Generate minimal, compilable reference assemblies for exactly the API surface your project uses from a binary dependency.</Description>
     <PackageTags>dotnet-tool;reference-assembly;stubs;cecil;il;modding</PackageTags>
     <!-- Plus LICENSE-EXCEPTION (packed below), which SPDX cannot express: it only adds permissions. -->
     <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageReleaseNotes>https://github.com/Tosox/minref/blob/master/CHANGELOG.md</PackageReleaseNotes>
     <RepositoryType>git</RepositoryType>
     <PackageProjectUrl>https://github.com/Tosox/minref</PackageProjectUrl>
     <RepositoryUrl>https://github.com/Tosox/minref</RepositoryUrl>
