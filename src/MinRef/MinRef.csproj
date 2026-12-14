@@ -15,7 +15,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>dotnet-minref</ToolCommandName>
     <PackageId>MinRef</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Authors>Tosox</Authors>
     <Copyright>Copyright (c) 2026 Tosox</Copyright>
     <Description>Generate minimal, compilable reference assemblies for exactly the API surface your project uses from a binary dependency.</Description>
